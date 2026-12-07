@@ -634,8 +634,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         header.write_u8(K_ENCODED_HEADER)?;
 
         pack_info.write_to(header)?;
-        unpack_info.write_to(header)?;
-        unpack_info.write_substreams(header)?;
+        unpack_info.write_to(header, true)?;
 
         header.write_u8(K_END)?;
 
@@ -645,7 +644,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
     fn write_streams_info<H: Write>(&mut self, header: &mut H) -> std::io::Result<()> {
         if self.pack_info.len() > 0 {
             self.pack_info.write_to(header)?;
-            self.unpack_info.write_to(header)?;
+            self.unpack_info.write_to(header, false)?;
         }
         self.unpack_info.write_substreams(header)?;
 

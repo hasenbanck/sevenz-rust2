@@ -63,3 +63,58 @@ fn test_unread_entry_data_of_an_encrypted_solid_block() {
         .unwrap();
     assert_eq!(second, Some(expected));
 }
+
+#[cfg(all(feature = "aes256", feature = "compress"))]
+#[test]
+fn test_wrong_password_that_decodes_the_header_cleanly() {
+    use std::io::Cursor;
+
+    use sevenz_rust2::{
+        ArchiveEntry, ArchiveReader, ArchiveWriter, EncoderMethod, Error, Password,
+        encoder_options::AesEncoderOptions,
+    };
+
+    // With this salt and IV the wrong password "wrong" decrypts the encrypted header to bytes that
+    // LZMA decodes to the declared size without an error. Only the header CRC reveals the wrong
+    // password.
+    let mut aes = AesEncoderOptions::new(Password::from("s3cr3t"));
+    aes.salt = [0; 16];
+    aes.iv = [0; 16];
+    aes.iv[..4].copy_from_slice(&5298u32.to_le_bytes());
+
+    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    writer.set_content_methods(vec![aes.into(), EncoderMethod::LZMA2.into()]);
+    writer
+        .push_archive_entry(
+            ArchiveEntry::new_file("otelcol"),
+            Some(Cursor::new(&b"the-program"[..])),
+        )
+        .unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+
+    match ArchiveReader::new(Cursor::new(bytes.as_slice()), Password::from("wrong")) {
+        Err(Error::MaybeBadPassword(_)) => {}
+        other => panic!("expected MaybeBadPassword, got {:?}", other.err()),
+    }
+
+    let mut reader = ArchiveReader::new(Cursor::new(bytes.as_slice()), "s3cr3t".into()).unwrap();
+    assert_eq!(reader.read_file("otelcol").unwrap(), b"the-program");
+}
+
+#[cfg(feature = "aes256")]
+#[test]
+fn test_wrong_password_with_the_header_crc_in_the_sub_streams_info() {
+    use sevenz_rust2::{ArchiveReader, Error, Password};
+
+    // The archive holds the CRC of its encrypted header in the SubStreamsInfo and none in the
+    // block. The wrong password "wrong" decrypts the header to bytes that LZMA decodes to the
+    // declared size without an error.
+    let path = "tests/resources/header_crc_in_sub_streams_encrypted.bin";
+    match ArchiveReader::open(path, Password::from("wrong")) {
+        Err(Error::MaybeBadPassword(_)) => {}
+        other => panic!("expected MaybeBadPassword, got {:?}", other.err()),
+    }
+
+    let mut reader = ArchiveReader::open(path, "s3cr3t".into()).unwrap();
+    assert_eq!(reader.read_file("otelcol").unwrap(), b"the-program");
+}

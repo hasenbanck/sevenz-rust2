@@ -782,8 +782,20 @@ impl Archive {
         } else {
             decoder
         };
-        if block.has_crc {
-            decoder = Box::new(Crc32VerifyingReader::new(decoder, unpack_size, block.crc));
+        // An encoded header stores its CRC in the block or in the SubStreamsInfo. A wrong password
+        // can decrypt the header to bytes that decode without an error. The CRC then reports the
+        // wrong password, and it also detects a damaged compressed header.
+        let header_crc = if block.has_crc {
+            Some(block.crc)
+        } else {
+            archive
+                .sub_streams_info
+                .as_ref()
+                .filter(|info| block.num_unpack_sub_streams == 1 && info.has_crc.contains(0))
+                .and_then(|info| info.crcs.first().copied())
+        };
+        if let Some(crc) = header_crc {
+            decoder = Box::new(Crc32VerifyingReader::new(decoder, unpack_size, crc));
         }
 
         Ok((decoder, unpack_size))
