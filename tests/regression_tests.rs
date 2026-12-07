@@ -131,3 +131,86 @@ fn extracting_an_entry_with_file_times_beyond_system_time_succeeds() {
         b"data"
     );
 }
+
+/// Returns the range of the next header of an archive.
+fn next_header_range(bytes: &[u8]) -> std::ops::Range<usize> {
+    // The start header holds the next header offset at 12 and its size at 20.
+    let offset = u64::from_le_bytes(bytes[12..20].try_into().unwrap()) as usize;
+    let size = u64::from_le_bytes(bytes[20..28].try_into().unwrap()) as usize;
+    32 + offset..32 + offset + size
+}
+
+/// Flips one bit at `index` and updates the next header CRC at 28 and the start header CRC at 8,
+/// which covers the bytes 12 to 32.
+fn flip_bit_in_next_header(bytes: &mut [u8], index: usize) {
+    let next_header = next_header_range(bytes);
+    bytes[index] ^= 0x01;
+    let next_header_crc = crc32fast::hash(&bytes[next_header]);
+    bytes[28..32].copy_from_slice(&next_header_crc.to_le_bytes());
+    let start_header_crc = crc32fast::hash(&bytes[12..32]);
+    bytes[8..12].copy_from_slice(&start_header_crc.to_le_bytes());
+}
+
+fn assert_checksum_error(bytes: &[u8]) {
+    match Archive::read(&mut Cursor::new(bytes), &Password::empty()) {
+        Err(Error::Io(error, _))
+            if matches!(
+                error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+                Some(Error::ChecksumVerificationFailed)
+            ) => {}
+        other => panic!("expected a checksum error, got {:?}", other.err()),
+    }
+}
+
+#[test]
+fn compressed_header_with_a_wrong_crc_in_the_sub_streams_info_is_rejected() {
+    // The archive holds the CRC of its encoded header in the SubStreamsInfo and none in the block.
+    let mut bytes = std::fs::read("tests/resources/header_crc_in_sub_streams.7z").unwrap();
+    Archive::read(&mut Cursor::new(bytes.as_slice()), &Password::empty()).unwrap();
+
+    // The encoded header ends with the end marker of the UnpackInfo, kSubStreamsInfo, kCRC, the
+    // all-defined flag, the header CRC and the end markers of the SubStreamsInfo and of the
+    // StreamsInfo.
+    let next_header = next_header_range(&bytes);
+    assert_eq!(bytes[next_header.start], 0x17, "the header must be encoded");
+    assert_eq!(
+        bytes[next_header.end - 10..next_header.end - 6],
+        [0x00, 0x08, 0x0A, 0x01]
+    );
+    assert_eq!(bytes[next_header.end - 2..next_header.end], [0x00, 0x00]);
+
+    flip_bit_in_next_header(&mut bytes, next_header.end - 6);
+    assert_checksum_error(&bytes);
+}
+
+#[test]
+fn encoded_header_holds_its_crc_in_the_block() {
+    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    for i in 0..32 {
+        let name = format!("a/rather/long/directory/name/that/compresses/well/file_{i}.txt");
+        writer
+            .push_archive_entry(ArchiveEntry::new_file(&name), Some(&b"data"[..]))
+            .unwrap();
+    }
+    let mut bytes = writer.finish().unwrap().into_inner();
+    let next_header = next_header_range(&bytes);
+    assert_eq!(bytes[next_header.start], 0x17, "the header must be encoded");
+
+    // The LZMA coder of the header block is followed by kCodersUnpackSize and the unpack size.
+    // The block CRC follows: kCRC, the all-defined flag and the CRC. The end markers of the
+    // UnpackInfo and of the StreamsInfo end the header, without a SubStreamsInfo.
+    let header = &bytes[next_header.clone()];
+    let lzma_coder = [0x23, 0x03, 0x01, 0x01, 0x05, 0x5D];
+    let coder = header
+        .windows(lzma_coder.len())
+        .position(|window| window == lzma_coder)
+        .unwrap();
+    let unpack_size = coder + lzma_coder.len() + 4;
+    assert_eq!(header[unpack_size], 0x0C);
+    let crc = unpack_size + 2 + header[unpack_size + 1].leading_ones() as usize;
+    assert_eq!(header[crc..crc + 2], [0x0A, 0x01]);
+    assert_eq!(header[crc + 6..], [0x00, 0x00]);
+
+    flip_bit_in_next_header(&mut bytes, next_header.start + crc + 2);
+    assert_checksum_error(&bytes);
+}

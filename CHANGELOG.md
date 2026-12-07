@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `ArchiveWriter` restores the position of its output when `push_archive_entry()` or
   `push_archive_entries()` fails. Entries that are pushed afterwards are readable.
+- The reader verifies the CRC of an encoded header that is stored in the SubStreamsInfo. A wrong
+  password that decrypts the header to valid LZMA data returns `Error::MaybeBadPassword` (#171).
+- `ArchiveWriter` stores the CRC of an encoded header in its block.
 
 ## 0.27.0 - 2026-11-26
 
