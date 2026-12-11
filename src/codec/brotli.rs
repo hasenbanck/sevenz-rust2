@@ -14,12 +14,17 @@ const HINT_UNIT_SIZE: usize = 65536;
 /// Custom decoder to support the custom format first implemented by zstdmt, which allows to have
 /// optional skippable frames.
 pub(crate) struct BrotliDecoder<R: Read> {
-    inner: Option<brotli::Decompressor<InnerReader<R>>>,
+    inner: Option<brotli::Decompressor<WindowCheck<R>>>,
     buffer_size: usize,
 }
 
 impl<R: Read> BrotliDecoder<R> {
-    pub(crate) fn new(mut input: R, buffer_size: usize) -> Result<Self, Error> {
+    /// Creates a decoder. A stream whose window exceeds `max_window_kb` is an error.
+    pub(crate) fn new(
+        mut input: R,
+        buffer_size: usize,
+        max_window_kb: Option<usize>,
+    ) -> Result<Self, Error> {
         let mut header = [0u8; 16];
         let header_read = match Read::read(&mut input, &mut header) {
             Ok(n) if n >= 4 => n,
@@ -48,7 +53,8 @@ impl<R: Read> BrotliDecoder<R> {
             InnerReader::new_standard(input, header[..header_read].to_vec())
         };
 
-        let decompressor = brotli::Decompressor::new(inner_reader, buffer_size);
+        let decompressor =
+            brotli::Decompressor::new(WindowCheck::new(inner_reader, max_window_kb), buffer_size);
 
         Ok(BrotliDecoder {
             inner: Some(decompressor),
@@ -59,32 +65,115 @@ impl<R: Read> BrotliDecoder<R> {
 
 impl<R: Read> Read for BrotliDecoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(inner) = &mut self.inner {
-            match inner.read(buf) {
-                Ok(0) => {
-                    let inner_reader = inner.get_mut();
-
-                    if inner_reader.read_next_frame_header()? {
-                        let reader = std::mem::replace(inner_reader, InnerReader::empty());
-                        let mut decompressor = brotli::Decompressor::new(reader, self.buffer_size);
-                        let result = decompressor.read(buf);
-                        self.inner = Some(decompressor);
-                        result
-                    } else {
-                        self.inner = None;
-                        Ok(0)
-                    }
+        let Some(inner) = &mut self.inner else {
+            return Ok(0);
+        };
+        match inner.read(buf) {
+            Ok(0) => {
+                if inner.get_mut().inner.read_next_frame_header()? {
+                    // The decompressor of the finished frame is dropped before the next one
+                    // allocates its window.
+                    let Some(finished) = self.inner.take() else {
+                        return Ok(0);
+                    };
+                    let finished = finished.into_inner();
+                    let reader = WindowCheck::new(finished.inner, finished.max_window_kb);
+                    let mut decompressor = brotli::Decompressor::new(reader, self.buffer_size);
+                    let result = decompressor.read(buf);
+                    self.inner = Some(decompressor);
+                    result
+                } else {
+                    self.inner = None;
+                    Ok(0)
                 }
-                result => result,
             }
-        } else {
-            Ok(0)
+            result => result,
         }
     }
 }
 
+/// Checks the window a Brotli stream declares in its first bits before the decompressor reads
+/// them.
+struct WindowCheck<R: Read> {
+    inner: InnerReader<R>,
+    max_window_kb: Option<usize>,
+    first: [u8; 2],
+    first_len: usize,
+    checked: bool,
+}
+
+impl<R: Read> WindowCheck<R> {
+    fn new(inner: InnerReader<R>, max_window_kb: Option<usize>) -> Self {
+        Self {
+            inner,
+            max_window_kb,
+            first: [0; 2],
+            first_len: 0,
+            checked: max_window_kb.is_none(),
+        }
+    }
+}
+
+impl<R: Read> Read for WindowCheck<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if self.checked {
+            return Ok(n);
+        }
+        let take = n.min(self.first.len() - self.first_len);
+        self.first[self.first_len..self.first_len + take].copy_from_slice(&buf[..take]);
+        self.first_len += take;
+        if let Some(window_bits) = window_bits(&self.first[..self.first_len]) {
+            self.checked = true;
+            let max_window_kb = self.max_window_kb.unwrap_or(usize::MAX);
+            let window_kb = (1u64 << window_bits) / 1024;
+            if window_kb > max_window_kb as u64 {
+                return Err(io::Error::other(Error::MaxMemLimited {
+                    max_kb: max_window_kb,
+                    actaul_kb: usize::try_from(window_kb).unwrap_or(usize::MAX),
+                }));
+            }
+        } else if n == 0 {
+            self.checked = true;
+        }
+        Ok(n)
+    }
+}
+
+/// Returns the window bits of a Brotli stream that starts with `bytes`, or `None` when the
+/// bytes end before the window bits. The bits are read from the least significant bit.
+fn window_bits(bytes: &[u8]) -> Option<u32> {
+    let available = 8 * bytes.len();
+    let bits = bytes
+        .iter()
+        .rev()
+        .fold(0u32, |bits, &byte| bits << 8 | u32::from(byte));
+    if available < 1 {
+        return None;
+    }
+    if bits & 1 == 0 {
+        return Some(16);
+    }
+    if available < 4 {
+        return None;
+    }
+    let n = (bits >> 1) & 0x07;
+    if n != 0 {
+        return Some(17 + n);
+    }
+    if available < 7 {
+        return None;
+    }
+    match (bits >> 4) & 0x07 {
+        0 => Some(17),
+        // The large window format declares the window bits in 6 bits after a zero bit.
+        1 if available < 14 => None,
+        1 => Some((bits >> 8) & 0x3F),
+        m => Some(8 + m),
+    }
+}
+
 enum InnerReader<R: Read> {
-    Empty,
     Standard {
         reader: R,
         header_buffer: Cursor<Vec<u8>>,
@@ -98,10 +187,6 @@ enum InnerReader<R: Read> {
 }
 
 impl<R: Read> InnerReader<R> {
-    fn empty() -> Self {
-        InnerReader::Empty
-    }
-
     fn new_standard(reader: R, header: Vec<u8>) -> Self {
         InnerReader::Standard {
             reader,
@@ -120,7 +205,6 @@ impl<R: Read> InnerReader<R> {
 
     fn read_next_frame_header(&mut self) -> io::Result<bool> {
         match self {
-            InnerReader::Empty => Ok(false),
             InnerReader::Standard { .. } => Ok(false),
             InnerReader::Skippable {
                 reader,
@@ -167,7 +251,6 @@ impl<R: Read> InnerReader<R> {
 impl<R: Read> Read for InnerReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            InnerReader::Empty => Ok(0),
             InnerReader::Standard {
                 reader,
                 header_buffer,

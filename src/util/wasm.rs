@@ -16,13 +16,58 @@ use crate::*;
 /// * `f` - JavaScript callback function to handle extracted entries
 #[wasm_bindgen]
 pub fn decompress(src: Uint8Array, pwd: &str, f: &Function) -> Result<(), String> {
+    decompress_impl(src, pwd, ExtractLimits::new(), f)
+}
+
+/// Decompresses a 7z archive in WebAssembly environment, enforcing the given limits.
+///
+/// The archive is rejected before `f` is called if it exceeds a limit. A limit that is
+/// `undefined` is not set.
+///
+/// # Arguments
+/// * `src` - Uint8Array containing the compressed archive data
+/// * `pwd` - Password string for encrypted archives (use empty string for unencrypted)
+/// * `max_total_size` - Maximum total size in bytes of all entries, see
+///   [`ExtractLimits::max_total_size`]
+/// * `max_entries` - Maximum number of entries, see [`ExtractLimits::max_entries`]
+/// * `max_memory_kb` - Maximum memory in KiB, see [`ExtractLimits::max_memory_kb`]
+/// * `f` - JavaScript callback function to handle extracted entries
+#[wasm_bindgen]
+pub fn decompress_with_limits(
+    src: Uint8Array,
+    pwd: &str,
+    max_total_size: Option<f64>,
+    max_entries: Option<usize>,
+    max_memory_kb: Option<usize>,
+    f: &Function,
+) -> Result<(), String> {
+    let mut limits = ExtractLimits::new();
+    if let Some(bytes) = max_total_size {
+        limits = limits.max_total_size(bytes as u64);
+    }
+    if let Some(count) = max_entries {
+        limits = limits.max_entries(count);
+    }
+    if let Some(kb) = max_memory_kb {
+        limits = limits.max_memory_kb(kb);
+    }
+    decompress_impl(src, pwd, limits, f)
+}
+
+fn decompress_impl(
+    src: Uint8Array,
+    pwd: &str,
+    limits: ExtractLimits,
+    f: &Function,
+) -> Result<(), String> {
     let mut src_reader = Uint8ArrayStream::new(src);
     let pos = src_reader.stream_position().map_err(|e| e.to_string())?;
     src_reader
         .seek(SeekFrom::Start(pos))
         .map_err(|e| e.to_string())?;
-    let mut seven =
-        ArchiveReader::new(src_reader, Password::from(pwd)).map_err(|e| e.to_string())?;
+    let mut seven = limits
+        .open(src_reader, Password::from(pwd))
+        .map_err(|e| e.to_string())?;
     seven
         .for_each_entries(|entry, reader| {
             if !entry.is_directory() {

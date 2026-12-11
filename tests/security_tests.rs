@@ -1089,6 +1089,300 @@ fn copy_chain_header(num_coders: u64) -> Vec<u8> {
     nh
 }
 
+/// A header with one block of two COPY coders over five packed bytes, and one file named `a`.
+/// The outer coder declares `outer_size` bytes, and the inner coder declares `inner_size` bytes.
+fn copy_pair_header(outer_size: u64, inner_size: u64) -> Vec<u8> {
+    let mut nh = copy_chain_header(2);
+    nh.truncate(nh.len() - 2); // files_info props end, header end
+    nh.extend_from_slice(&[
+        K_NAME, 0x05, 0x00, // property size, external
+        b'a', 0x00, 0x00, 0x00,  // "a", terminator
+        K_END, // files_info props end
+        K_END, // header end
+    ]);
+    let sizes = [K_CODERS_UNPACK_SIZE, 0x05, 0x05];
+    let at = nh
+        .windows(sizes.len())
+        .position(|window| window == sizes)
+        .unwrap();
+    let mut encoded = vec![K_CODERS_UNPACK_SIZE];
+    write_number(&mut encoded, outer_size);
+    write_number(&mut encoded, inner_size);
+    nh.splice(at..at + sizes.len(), encoded);
+    nh
+}
+
+/// The inner coder of a chain declares one byte, and its packed stream holds five. The outer
+/// coder must receive one byte, and the block must fail its declared size of five bytes.
+#[test]
+fn inner_coder_output_is_bounded_by_its_declared_size() {
+    let bytes = raw_7z_with_packed(&[0xAA; 5], &copy_pair_header(5, 5));
+    assert!(decode_err(&bytes).is_ok(), "consistent sizes must decode");
+
+    let bytes = raw_7z_with_packed(&[0xAA; 5], &copy_pair_header(5, 1));
+    assert!(
+        decode_err(&bytes).is_err(),
+        "an inner coder must not produce more than its declared size"
+    );
+}
+
+/// The inner coder of a chain declares five bytes, and its packed stream holds ten. The block
+/// must fail with the surplus, as a block of one coder does.
+#[test]
+fn inner_coder_with_surplus_output_is_rejected() {
+    let mut nh = copy_pair_header(5, 5);
+    let pack_size = [K_SIZE, 0x05];
+    let at = nh
+        .windows(2)
+        .position(|window| window == pack_size)
+        .unwrap();
+    nh[at + 1] = 0x0A;
+    let bytes = raw_7z_with_packed(&[0xAA; 10], &nh);
+
+    assert!(
+        decode_err(&bytes).is_err(),
+        "an inner coder with more output than it declares must be an error"
+    );
+}
+
+/// The inner coder of a chain declares 1 TiB for a file of five bytes. Decoding the block
+/// decodes that 1 TiB, and opening the archive must reject it.
+#[test]
+fn block_with_an_oversized_inner_coder_is_rejected() {
+    let bytes = raw_7z_with_packed(&[0xAA; 5], &copy_pair_header(5, 1 << 40));
+
+    let result = open_err(&bytes);
+
+    assert!(
+        result.is_err(),
+        "an inner coder must not declare far more than the block output"
+    );
+}
+
+/// A header like `copy_chain_header` with LZMA2 coders of a 512 KiB dictionary that each
+/// declare 512 KiB of output.
+fn lzma2_chain_header(num_coders: u64) -> Vec<u8> {
+    let copy = copy_chain_header(num_coders);
+    let coders_end = copy
+        .iter()
+        .position(|&b| b == K_CODERS_UNPACK_SIZE)
+        .unwrap();
+    let mut nh = copy[..coders_end].to_vec();
+    let mut start = nh.len() - 2 * num_coders as usize - 2 * (num_coders as usize - 1);
+    for _ in 0..num_coders {
+        // id_size 1 with properties, LZMA2, one property byte, a dictionary of 512 KiB
+        nh.splice(start..start + 2, [0x21, 0x21, 0x01, 14]);
+        start += 4;
+    }
+    nh.push(K_CODERS_UNPACK_SIZE);
+    for _ in 0..num_coders {
+        write_number(&mut nh, 512 << 10);
+    }
+    nh.extend_from_slice(&copy[coders_end + 1 + num_coders as usize..]);
+    nh
+}
+
+/// Each LZMA2 decoder of 616 KiB fits a memory limit of 1 MiB. The decoders of a block use at
+/// most four times the limit together, which six decoders fit and seven exceed.
+#[test]
+fn decoders_of_a_block_are_bounded_together() {
+    for (num_coders, fits) in [(6, true), (7, false)] {
+        let bytes = raw_7z_with_packed(&[0xAA; 5], &lzma2_chain_header(num_coders));
+        let mut reader =
+            ArchiveReader::new_with_memory_limit(Cursor::new(bytes), Password::empty(), 1024)
+                .unwrap();
+
+        let result = reader.for_each_entries(|_, data| {
+            std::io::copy(data, &mut std::io::sink())?;
+            Ok(true)
+        });
+
+        assert_eq!(
+            !matches!(result, Err(Error::MaxMemLimited { max_kb: 4096, .. })),
+            fits,
+            "{num_coders} coders: {result:?}"
+        );
+    }
+}
+
+/// 7-Zip compresses an executable with BCJ2, a PPMd model of 64 MiB and two LZMA coders. Each
+/// decoder fits a memory limit of 64 MiB.
+#[cfg(feature = "ppmd")]
+#[test]
+fn bcj2_ppmd_archive_extracts_under_the_size_of_its_model() {
+    let bytes = std::fs::read("tests/resources/ppmd_bcj2_mem64m.7z").unwrap();
+    let mut reader =
+        ArchiveReader::new_with_memory_limit(Cursor::new(bytes), Password::empty(), 64 * 1024)
+            .unwrap();
+    let mut size = 0;
+    reader
+        .for_each_entries(|_, data| {
+            size += std::io::copy(data, &mut std::io::sink())?;
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(size, 16088);
+}
+
+/// The zstd encoder uses a window of 128 MiB at level 22. The window is the dictionary of the
+/// decoder and must fit the memory limit.
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_window_over_the_memory_limit_is_a_memory_error() {
+    let mut bytes = Vec::new();
+    let mut writer = ArchiveWriter::new(Cursor::new(&mut bytes)).unwrap();
+    writer.set_content_methods(vec![
+        sevenz_rust2::encoder_options::ZstandardOptions::from_level(22).into(),
+    ]);
+    writer
+        .push_archive_entry(ArchiveEntry::new_file("a"), Some(&[7u8; 4096][..]))
+        .unwrap();
+    writer.finish().unwrap();
+
+    for (limit_kb, fits) in [(128 * 1024, true), (64 * 1024, false)] {
+        let mut reader =
+            ArchiveReader::new_with_memory_limit(Cursor::new(&bytes), Password::empty(), limit_kb)
+                .unwrap();
+        let result = reader.for_each_entries(|_, data| {
+            std::io::copy(data, &mut std::io::sink())?;
+            Ok(true)
+        });
+        if fits {
+            assert!(result.is_ok(), "{limit_kb} KiB: {result:?}");
+        } else {
+            assert!(
+                matches!(result, Err(Error::MaxMemLimited { .. })),
+                "{limit_kb} KiB: {result:?}"
+            );
+        }
+    }
+}
+
+/// A header with one block and one file. A BCJ2 coder decodes the block. Its first input reads
+/// the last coder of `chain`, and each coder of `chain` reads the next one. The last coder of
+/// `chain` reads the first packed stream. Each coder of `chain` declares `chain_size` bytes of
+/// output and BCJ2 declares `size` bytes. A coder of `chain` is a simple coder record.
+fn bcj2_graph_header(chain: &[&[u8]], chain_size: u64, pack_sizes: [u64; 4], size: u64) -> Vec<u8> {
+    let mut nh = vec![
+        K_HEADER,
+        K_MAIN_STREAMS_INFO,
+        K_PACK_INFO,
+        0x00,
+        0x04,
+        K_SIZE,
+    ];
+    for pack_size in pack_sizes {
+        write_number(&mut nh, pack_size);
+    }
+    nh.extend_from_slice(&[K_END, K_UNPACK_INFO, K_FOLDER, 0x01, 0x00]);
+    write_number(&mut nh, 1 + chain.len() as u64); // num_coders
+    nh.extend_from_slice(&[0x14, 0x03, 0x03, 0x01, 0x1B, 0x04, 0x01]); // BCJ2, 4 in, 1 out
+    for coder in chain {
+        nh.extend_from_slice(coder);
+    }
+    // Bind pairs: BCJ2 input 0 reads coder 1, and the input of coder j reads coder j + 1.
+    let num_coders = chain.len() as u64;
+    nh.extend_from_slice(&[0x00, 0x01]);
+    for j in 1..num_coders {
+        write_number(&mut nh, 4 + j - 1);
+        write_number(&mut nh, j + 1);
+    }
+    // Packed streams: the input of the last coder, then the BCJ2 inputs 1 to 3.
+    write_number(&mut nh, 4 + num_coders - 1);
+    nh.extend_from_slice(&[0x01, 0x02, 0x03]);
+    nh.push(K_CODERS_UNPACK_SIZE);
+    write_number(&mut nh, size);
+    for _ in 0..num_coders {
+        write_number(&mut nh, chain_size);
+    }
+    nh.extend_from_slice(&[
+        K_END,
+        K_SUB_STREAMS_INFO,
+        K_END,
+        K_END,
+        K_FILES_INFO,
+        0x01,
+        K_END,
+        K_END,
+    ]);
+    nh
+}
+
+/// Opens `bytes` under a memory limit of `limit_kb` and reads every entry.
+fn decode_with_memory_limit(bytes: Vec<u8>, limit_kb: usize) -> Result<(), Error> {
+    let mut reader =
+        ArchiveReader::new_with_memory_limit(Cursor::new(bytes), Password::empty(), limit_kb)?;
+    reader.for_each_entries(|_, data| {
+        std::io::copy(data, &mut std::io::sink())?;
+        Ok(true)
+    })
+}
+
+/// The fixed buffers of a block hold 96 MiB. A BCJ2 decoder needs 1 MiB, and 27 BZIP2
+/// decoders need 97,578 KiB. Together they exceed the fixed buffers of the block.
+#[cfg(feature = "bzip2")]
+#[test]
+fn bcj2_buffers_count_against_the_block() {
+    let bzip2: &[u8] = &[0x03, 0x04, 0x02, 0x02];
+    let nh = bcj2_graph_header(&[bzip2; 27], 1, [1, 1, 1, 5], 1);
+    let bytes = raw_7z_with_packed(&[0x00; 8], &nh);
+
+    let result = decode_with_memory_limit(bytes, 1024);
+
+    assert!(
+        matches!(result, Err(Error::MaxMemLimited { max_kb: 98304, .. })),
+        "{result:?}"
+    );
+}
+
+/// A COPY coder feeds the main input of BCJ2 and declares 4 bytes. Its packed stream holds 8
+/// bytes, and BCJ2 reads 8 bytes from it. The output of the COPY coder exceeds its declared
+/// size.
+#[test]
+fn inner_coder_of_a_coder_graph_with_surplus_output_is_rejected() {
+    let copy: &[u8] = &[0x01, 0x00];
+    let nh = bcj2_graph_header(&[copy], 4, [8, 0, 0, 5], 8);
+    let mut packed = vec![0x41; 8];
+    packed.extend_from_slice(&[0x00; 5]);
+    let bytes = raw_7z_with_packed(&packed, &nh);
+
+    let result = decode_with_memory_limit(bytes, usize::MAX / 1024);
+
+    assert!(
+        matches!(&result, Err(Error::Io(e, _)) if e.kind() == std::io::ErrorKind::InvalidData),
+        "{result:?}"
+    );
+}
+
+/// An encrypted zstd frame has a window of 128 MiB. The callback reads nothing, and the reader
+/// drains the entry. A window over the limit is a memory error, also behind a password.
+#[cfg(all(feature = "zstd", feature = "aes256"))]
+#[test]
+fn encrypted_zstd_window_over_the_memory_limit_is_a_memory_error() {
+    use sevenz_rust2::encoder_options::{AesEncoderOptions, ZstandardOptions};
+
+    let mut bytes = Vec::new();
+    let mut writer = ArchiveWriter::new(Cursor::new(&mut bytes)).unwrap();
+    writer.set_content_methods(vec![
+        AesEncoderOptions::new(Password::new("test")).into(),
+        ZstandardOptions::from_level(22).into(),
+    ]);
+    writer
+        .push_archive_entry(ArchiveEntry::new_file("a"), Some(&[7u8; 4096][..]))
+        .unwrap();
+    writer.finish().unwrap();
+
+    let mut reader =
+        ArchiveReader::new_with_memory_limit(Cursor::new(&bytes), Password::new("test"), 65536)
+            .unwrap();
+    let result = reader.for_each_entries(|_, _| Ok(true));
+
+    assert!(
+        matches!(result, Err(Error::MaxMemLimited { .. })),
+        "{result:?}"
+    );
+}
+
 /// The decoder nests one reader for each coder of a block, and a long chain of coders exhausts
 /// the stack. 7-Zip accepts at most 64 coders in a block.
 #[test]
@@ -1667,4 +1961,42 @@ fn extract_limits_apply_to_encrypted_archives() {
     )
     .unwrap();
     assert_eq!(std::fs::read(dest.join("secret.txt")).unwrap(), b"secret");
+}
+
+/// The AES coder of an encrypted LZMA2 block declares the compressed size, which exceeds the
+/// entry for small data. A size limit that fits the entry must extract it.
+#[cfg(feature = "aes256")]
+#[test]
+fn size_limit_of_the_entries_extracts_an_encrypted_lzma2_archive() {
+    use sevenz_rust2::{
+        EncoderConfiguration, EncoderMethod, decompress_with_extract_fn_password_and_limits,
+        default_entry_extract_fn, encoder_options::AesEncoderOptions,
+    };
+
+    let mut bytes = Vec::new();
+    {
+        let mut writer = ArchiveWriter::new(Cursor::new(&mut bytes)).unwrap();
+        writer.set_content_methods(vec![
+            AesEncoderOptions::new(Password::new("test")).into(),
+            EncoderConfiguration::new(EncoderMethod::LZMA2),
+        ]);
+        writer
+            .push_archive_entry(ArchiveEntry::new_file("hello.txt"), Some(b"hello" as &[u8]))
+            .unwrap();
+        writer.finish().unwrap();
+    }
+
+    let dest = tempdir().unwrap();
+    decompress_with_extract_fn_password_and_limits(
+        Cursor::new(bytes.as_slice()),
+        dest.path(),
+        Password::new("test"),
+        ExtractLimits::new().max_total_size(5),
+        default_entry_extract_fn,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(dest.path().join("hello.txt")).unwrap(),
+        b"hello"
+    );
 }

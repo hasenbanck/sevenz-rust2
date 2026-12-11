@@ -19,6 +19,7 @@ thread_local! {
     static BUDGET: Cell<usize> = const { Cell::new(UNLIMITED) };
     static EXHAUST_ON_REFUSAL: Cell<bool> = const { Cell::new(false) };
     static EXHAUSTED: Cell<bool> = const { Cell::new(false) };
+    static LOWEST_BUDGET: Cell<usize> = const { Cell::new(UNLIMITED) };
 }
 
 /// Returns true when an allocation of `size` bytes exceeds the limit or memory is exhausted on
@@ -37,6 +38,7 @@ fn take_budget(size: usize) -> bool {
         UNLIMITED => true,
         left if size <= left => {
             budget.set(left - size);
+            LOWEST_BUDGET.with(|lowest| lowest.set(lowest.get().min(left - size)));
             true
         }
         _ => false,
@@ -117,6 +119,15 @@ fn with_allocation_budget<T>(budget: usize, f: impl FnOnce() -> T) -> T {
     result
 }
 
+/// Runs `f` and returns its result with the peak of its live bytes on this thread.
+#[cfg(all(any(feature = "brotli", feature = "lz4"), feature = "compress"))]
+fn with_peak_allocation<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    const START: usize = usize::MAX / 2;
+    LOWEST_BUDGET.with(|lowest| lowest.set(START));
+    let result = with_allocation_budget(START, f);
+    (result, START - LOWEST_BUDGET.with(Cell::get))
+}
+
 /// Returns true when `result` failed because an allocation was refused.
 fn is_allocation_error<T: std::fmt::Debug>(result: &Result<T, sevenz_rust2::Error>) -> bool {
     matches!(result, Err(e) if e.to_string().contains("cannot allocate"))
@@ -176,11 +187,12 @@ fn unique_names_header(num_files: u32) -> Vec<u8> {
     nh
 }
 
-/// The name index of 100,000 entries needs more than 1 MiB in one allocation.
+/// The name index needs more than 1 MiB in one allocation.
 /// `ArchiveReader::from_archive` cannot return an error. Reading an entry must return one.
 #[test]
 fn name_index_allocation_failure_returns_an_error() {
-    let mut source = Cursor::new(raw_7z_exact(&[], &unique_names_header(100_000)));
+    let num_files = (1 << 20) / size_of::<usize>() as u32 + 1;
+    let mut source = Cursor::new(raw_7z_exact(&[], &unique_names_header(num_files)));
     let archive = Archive::read(&mut source, &Password::empty()).unwrap();
     let name = archive.files[0].name().to_string();
 
@@ -587,11 +599,12 @@ fn next_header_size_error_returns_under_a_zero_budget() {
     );
 }
 
-/// An encoded header with one PPMd coder that needs 16 MiB of model memory. Its packed stream
-/// holds the five bytes that start the range decoder.
+/// An encoded header with `num_coders` chained PPMd coders that each need `memory_size` bytes
+/// of model memory. Each coder reads the output of the next one, and the last one reads the
+/// packed stream. It holds the five bytes that start the range decoder.
 #[cfg(feature = "ppmd")]
-fn ppmd_encoded_header() -> Vec<u8> {
-    vec![
+fn ppmd_encoded_header(num_coders: u8, memory_size: u32) -> Vec<u8> {
+    let mut header = vec![
         0x17, // kEncodedHeader
         0x06, // kPackInfo
         0x00, // pack_pos
@@ -603,17 +616,24 @@ fn ppmd_encoded_header() -> Vec<u8> {
         0x0B, // kFolder
         0x01, // num_blocks
         0x00, // external
-        0x01, // num_coders
-        0x23, // coder flags: id_size=3, simple, has attributes
-        0x03, 0x04, 0x01, // coder id = PPMD
-        0x05, // properties size
-        0x06, // order
-        0x00, 0x00, 0x00, 0x01, // memory size = 16 MiB
-        0x0C, // kCodersUnpackSize
-        0x01, // unpack size
-        0x00, // unpack_info end
-        0x00, // streams_info end
-    ]
+        num_coders,
+    ];
+    for _ in 0..num_coders {
+        header.extend_from_slice(&[
+            0x23, // coder flags: id_size=3, simple, has attributes
+            0x03, 0x04, 0x01, // coder id = PPMD
+            0x05, // properties size
+            0x06, // order
+        ]);
+        header.extend_from_slice(&memory_size.to_le_bytes());
+    }
+    for coder in 0..num_coders - 1 {
+        header.extend_from_slice(&[coder, coder + 1]); // bind pair: in_index, out_index
+    }
+    header.push(0x0C); // kCodersUnpackSize
+    header.resize(header.len() + usize::from(num_coders), 0x01);
+    header.extend_from_slice(&[0x00, 0x00]); // unpack_info end, streams_info end
+    header
 }
 
 /// The PPMd model memory exceeds the limit, and its refusal exhausts the memory. Opening the
@@ -621,7 +641,7 @@ fn ppmd_encoded_header() -> Vec<u8> {
 #[cfg(feature = "ppmd")]
 #[test]
 fn ppmd_memory_allocation_failure_returns_an_error() {
-    let mut source = Cursor::new(raw_7z_exact(&[0x00; 5], &ppmd_encoded_header()));
+    let mut source = Cursor::new(raw_7z_exact(&[0x00; 5], &ppmd_encoded_header(1, 16 << 20)));
 
     let result = with_exhausting_allocation_limit(1 << 20, || {
         Archive::read(&mut source, &Password::empty()).map(|_| ())
@@ -631,4 +651,636 @@ fn ppmd_memory_allocation_failure_returns_an_error() {
         is_allocation_error(&result),
         "PPMd memory that does not fit must be an allocation error, got {result:?}"
     );
+}
+
+/// A plain header with `num_files` entries without a stream. A header byte describes eight
+/// entries, and the header is padded to `num_files` bytes.
+fn many_entries_header(num_files: usize) -> Vec<u8> {
+    let mut nh = vec![0x01, 0x05]; // kHeader, kFilesInfo
+    write_number(&mut nh, num_files as u64);
+    let bits = num_files.div_ceil(8);
+    nh.push(0x0E); // kEmptyStream
+    write_number(&mut nh, bits as u64);
+    nh.resize(nh.len() + bits, 0xFF);
+    nh.extend_from_slice(&[0x00, 0x00]); // files_info props end, header end
+    nh.resize(num_files + 16, 0x00);
+    nh
+}
+
+/// An encoded header of one byte has a PPMd model of 1 GiB. The entry limit bounds the size
+/// of the header and the memory of its decoder. The model must be rejected before it is
+/// allocated.
+#[cfg(all(feature = "ppmd", feature = "util"))]
+#[test]
+fn entry_limit_bounds_the_header_decoder() {
+    let source = Cursor::new(raw_7z_exact(&[0x00; 5], &ppmd_encoded_header(1, 1 << 30)));
+    let dest = tempfile::tempdir().unwrap();
+    let limits = sevenz_rust2::ExtractLimits::new().max_entries(10);
+
+    let result = with_allocation_limit(128 << 20, || {
+        sevenz_rust2::decompress_with_limits(source, dest.path(), limits)
+    });
+
+    assert!(
+        matches!(result, Err(sevenz_rust2::Error::MaxMemLimited { .. })),
+        "the entry limit must reject the PPMd model, got {result:?}"
+    );
+}
+
+/// An encoded header has two chained PPMd models of 40 MiB. Under the entry limit the decoders
+/// of the header may use 64 MiB together.
+#[cfg(all(feature = "ppmd", feature = "util"))]
+#[test]
+fn entry_limit_bounds_the_header_decoders_together() {
+    let source = Cursor::new(raw_7z_exact(&[0x00; 5], &ppmd_encoded_header(2, 40 << 20)));
+    let dest = tempfile::tempdir().unwrap();
+    let limits = sevenz_rust2::ExtractLimits::new().max_entries(10);
+
+    let result = sevenz_rust2::decompress_with_limits(source, dest.path(), limits);
+
+    assert!(
+        matches!(result, Err(sevenz_rust2::Error::MaxMemLimited { .. })),
+        "the entry limit must reject the second PPMd model, got {result:?}"
+    );
+}
+
+/// A header of 200 KB declares 200,000 entries. Their entry structures need more than 16 MB.
+/// The entry limit must reject the archive before the entries are allocated.
+#[cfg(feature = "util")]
+#[test]
+fn entry_limit_rejects_entries_before_their_allocation() {
+    let source = Cursor::new(raw_7z_exact(&[], &many_entries_header(200_000)));
+    let dest = tempfile::tempdir().unwrap();
+    let limits = sevenz_rust2::ExtractLimits::new().max_entries(10);
+
+    let result = with_allocation_budget(4 << 20, || {
+        sevenz_rust2::decompress_with_limits(source, dest.path(), limits)
+    });
+
+    assert!(
+        matches!(
+            result,
+            Err(sevenz_rust2::Error::EntryLimitExceeded {
+                max: 10,
+                actual: 200_000
+            })
+        ),
+        "the entry limit must reject the archive, got {result:?}"
+    );
+}
+
+/// A header of 400 KB fits a memory limit of 1 MiB. Its 400,000 entries need more than 16 MB.
+/// The memory limit must reject the archive before the entries are allocated.
+#[test]
+fn memory_limit_covers_the_parsed_entries() {
+    let source = Cursor::new(raw_7z_exact(&[], &many_entries_header(400_000)));
+
+    let result = with_allocation_budget(4 << 20, || {
+        ArchiveReader::new_with_memory_limit(source, Password::empty(), 1024).map(|_| ())
+    });
+
+    assert!(
+        matches!(
+            result,
+            Err(sevenz_rust2::Error::MaxMemLimited { max_kb: 1024, .. })
+        ),
+        "the memory limit must reject the parsed entries, got {result:?}"
+    );
+}
+
+/// A plain header with `num_files` entries without streams and the files info `properties`,
+/// each an ID with its data. The header is padded to admit `num_files` items.
+fn entries_header(num_files: usize, properties: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut nh = vec![0x01, 0x05]; // kHeader, kFilesInfo
+    write_number(&mut nh, num_files as u64);
+    let bits = num_files.div_ceil(8);
+    nh.push(0x0E); // kEmptyStream
+    write_number(&mut nh, bits as u64);
+    nh.resize(nh.len() + bits, 0xFF);
+    for (id, data) in properties {
+        nh.push(*id);
+        write_number(&mut nh, data.len() as u64);
+        nh.extend_from_slice(data);
+    }
+    nh.extend_from_slice(&[0x00, 0x00]); // files_info props end, header end
+    let len = nh.len().max(num_files + 16);
+    nh.resize(len, 0x00);
+    nh
+}
+
+/// The kName property for `names`, each a list of UTF-16 units.
+fn names_property(names: impl Iterator<Item = Vec<u16>>) -> (u8, Vec<u8>) {
+    let mut data = vec![0x00]; // not external
+    for name in names {
+        for unit in name.into_iter().chain([0]) {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    (0x11, data)
+}
+
+/// Returns the smallest memory limit in KiB under which the plain `header` opens.
+fn smallest_memory_limit_kb(header: &[u8]) -> usize {
+    smallest_archive_memory_limit_kb(&raw_7z_exact(&[], header))
+}
+
+/// Returns the smallest memory limit in KiB under which the archive `bytes` opens.
+fn smallest_archive_memory_limit_kb(bytes: &[u8]) -> usize {
+    let opens = |limit_kb| {
+        Archive::read_with_memory_limit(&mut Cursor::new(&bytes), &Password::empty(), limit_kb)
+            .is_ok()
+    };
+    let (mut low, mut high) = (1, 1 << 30);
+    assert!(opens(high));
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if opens(mid) {
+            high = mid
+        } else {
+            low = mid + 1
+        }
+    }
+    low
+}
+
+/// Opens `header` under a memory limit of `limit_kb`.
+fn open_header(header: &[u8], limit_kb: usize) -> Result<(), sevenz_rust2::Error> {
+    let bytes = raw_7z_exact(&[], header);
+    Archive::read_with_memory_limit(&mut Cursor::new(&bytes), &Password::empty(), limit_kb)
+        .map(|_| ())
+}
+
+const NUM_FILES: usize = 100_000;
+
+/// Each entry gets a name of 4 CJK units, which needs 12 bytes as UTF-8. The names must count
+/// against the limit under which the entries without names open.
+#[test]
+fn memory_limit_covers_the_entry_names() {
+    let limit_kb = smallest_memory_limit_kb(&entries_header(NUM_FILES, &[]));
+    let names = names_property((0..NUM_FILES).map(|_| vec![0x4E00; 4]));
+
+    let result = open_header(&entries_header(NUM_FILES, &[names]), limit_kb);
+
+    assert!(
+        matches!(result, Err(sevenz_rust2::Error::MaxMemLimited { .. })),
+        "{result:?}"
+    );
+}
+
+/// The kEmptyFile and kAnti bit sets of 100,000 bits need 25 KB. They must count against the
+/// limit under which the entries without them open.
+#[test]
+fn memory_limit_covers_the_bit_sets() {
+    let limit_kb = smallest_memory_limit_kb(&entries_header(NUM_FILES, &[]));
+    let bits = vec![0x00; NUM_FILES.div_ceil(8)];
+
+    let result = open_header(
+        &entries_header(NUM_FILES, &[(0x0F, bits.clone()), (0x10, bits)]),
+        limit_kb,
+    );
+
+    assert!(
+        matches!(result, Err(sevenz_rust2::Error::MaxMemLimited { .. })),
+        "{result:?}"
+    );
+}
+
+/// A plain header of 2 MiB with one entry exceeds the header size an entry limit of 1 allows.
+#[cfg(feature = "util")]
+#[test]
+fn entry_limit_bounds_the_plain_header() {
+    let mut header = many_entries_header(1);
+    header.resize(2 << 20, 0x00);
+    let source = Cursor::new(raw_7z_exact(&[], &header));
+    let dest = tempfile::tempdir().unwrap();
+    let limits = sevenz_rust2::ExtractLimits::new().max_entries(1);
+
+    let result = sevenz_rust2::decompress_with_limits(source, dest.path(), limits);
+
+    assert!(
+        matches!(&result, Err(sevenz_rust2::Error::Other(message)) if message.contains("entry limit")),
+        "the entry limit must reject the header, got {result:?}"
+    );
+}
+
+/// A decoded header of 2 MiB exceeds a memory limit of 1 MiB.
+#[test]
+fn memory_limit_covers_the_decoded_header() {
+    let mut source = Cursor::new(copy_encoded_header_archive(2 << 20));
+
+    let result = Archive::read_with_memory_limit(&mut source, &Password::empty(), 1024);
+
+    assert!(
+        matches!(
+            result,
+            Err(sevenz_rust2::Error::MaxMemLimited { max_kb: 1024, .. })
+        ),
+        "{result:?}"
+    );
+}
+
+/// Pads `header` with zeros to `count` bytes, so the header length admits `count` items.
+fn padded(mut header: Vec<u8>, count: usize) -> Vec<u8> {
+    header.resize(count + 16, 0x00);
+    header
+}
+
+/// A header that declares `count` blocks. The blocks are allocated before any is read.
+fn many_blocks_header(count: usize) -> Vec<u8> {
+    let mut nh = vec![0x01, 0x04, 0x07, 0x0B]; // kHeader, kMainStreamsInfo, kUnpackInfo, kFolder
+    write_number(&mut nh, count as u64);
+    nh.push(0x00); // external
+    padded(nh, count)
+}
+
+/// A header with `count` pack streams and a CRC bit for each. The CRC values are absent.
+fn many_pack_crcs_header(count: usize) -> Vec<u8> {
+    let mut nh = vec![0x01, 0x04, 0x06, 0x00]; // kHeader, kMainStreamsInfo, kPackInfo, pack_pos
+    write_number(&mut nh, count as u64);
+    nh.extend_from_slice(&[0x0A, 0x00]); // kCRC, not all defined
+    nh.resize(nh.len() + count.div_ceil(8), 0x00);
+    nh.extend_from_slice(&[0x00, 0x00, 0x00]); // pack info end, streams info end, header end
+    padded(nh, count)
+}
+
+/// A header with one block that declares `count` sub-streams without their sizes.
+fn many_sub_streams_header(count: usize) -> Vec<u8> {
+    let mut nh = vec![
+        0x01, 0x04, // kHeader, kMainStreamsInfo
+        0x06, 0x00, 0x01, 0x09, 0x01, 0x00, // kPackInfo: one pack stream of 1 byte
+        0x07, 0x0B, 0x01, 0x00, // kUnpackInfo, kFolder, one block, external
+        0x01, 0x01, 0x00, // one coder: COPY
+        0x0C, 0x01, 0x00, // kCodersUnpackSize: 1 byte, unpack info end
+        0x08, 0x0D, // kSubStreamsInfo, kNumUnpackStream
+    ];
+    write_number(&mut nh, count as u64);
+    nh.extend_from_slice(&[0x00, 0x00, 0x00]); // sub-streams end, streams info end, header end
+    padded(nh, count)
+}
+
+/// Each header of 200 KB fits a memory limit of 1 MiB. Its parsed structures need more than
+/// 1 MB. The memory limit must reject the archive before the structures are allocated.
+#[test]
+fn memory_limit_covers_the_parsed_header() {
+    for (name, header) in [
+        ("blocks", many_blocks_header(200_000)),
+        ("pack CRCs", many_pack_crcs_header(200_000)),
+        ("sub-streams", many_sub_streams_header(200_000)),
+    ] {
+        let mut source = Cursor::new(raw_7z_exact(&[0x00], &header));
+
+        let result = with_allocation_budget(4 << 20, || {
+            Archive::read_with_memory_limit(&mut source, &Password::empty(), 1024).map(|_| ())
+        });
+
+        assert!(
+            matches!(
+                result,
+                Err(sevenz_rust2::Error::MaxMemLimited { max_kb: 1024, .. })
+            ),
+            "the memory limit must reject the parsed {name}, got {result:?}"
+        );
+    }
+}
+
+/// A solid archive stored with COPY. An entry of 8 MiB comes before a small entry.
+#[cfg(feature = "compress")]
+fn solid_archive_with_a_large_first_entry() -> Vec<u8> {
+    use sevenz_rust2::{
+        ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, SourceReader,
+    };
+
+    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    writer.set_content_methods(vec![EncoderConfiguration::new(EncoderMethod::COPY)]);
+    let entries = vec![
+        ArchiveEntry::new_file("large"),
+        ArchiveEntry::new_file("small"),
+    ];
+    let readers = vec![
+        SourceReader::new(Cursor::new(vec![0u8; 8 << 20])),
+        SourceReader::new(Cursor::new(b"small".to_vec())),
+    ];
+    writer.push_archive_entries(entries, readers).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+/// Reading the small entry of a solid block must not buffer the large entry before it.
+#[cfg(feature = "compress")]
+#[test]
+fn read_file_does_not_buffer_the_other_entries_of_a_solid_block() {
+    let source = Cursor::new(solid_archive_with_a_large_first_entry());
+    let mut reader = ArchiveReader::new(source, Password::empty()).unwrap();
+    reader.set_thread_count(1);
+
+    let result = with_allocation_budget(4 << 20, || reader.read_file("small"));
+
+    assert_eq!(result.unwrap(), b"small");
+}
+
+/// A plain header with `num_files` entries without a stream. Each name holds `name_len` units,
+/// and the last unit makes it unique.
+fn long_names_header(num_files: u16, name_len: usize) -> Vec<u8> {
+    let mut nh = vec![0x01, 0x05]; // kHeader, kFilesInfo
+    write_number(&mut nh, num_files as u64);
+    let bits = (num_files as usize).div_ceil(8);
+    nh.push(0x0E); // kEmptyStream
+    write_number(&mut nh, bits as u64);
+    nh.resize(nh.len() + bits, 0xFF);
+    nh.push(0x11); // kName
+    write_number(&mut nh, 2 * (name_len as u64 + 1) * num_files as u64 + 1);
+    nh.push(0x00); // external
+    for i in 0..num_files {
+        for _ in 1..name_len {
+            nh.extend_from_slice(&0x61u16.to_le_bytes());
+        }
+        nh.extend_from_slice(&(0x100 + i).to_le_bytes());
+        nh.extend_from_slice(&[0, 0]);
+    }
+    nh.extend_from_slice(&[0x00, 0x00]); // files_info props end, header end
+    nh
+}
+
+/// The names of 1,000 entries hold 4 MB. Looking up an entry by its name must not copy them.
+#[test]
+fn name_index_does_not_copy_the_names() {
+    let source = Cursor::new(raw_7z_exact(&[], &long_names_header(1000, 4096)));
+    let reader = ArchiveReader::new(source, Password::empty()).unwrap();
+    let name = reader.archive().files[999].name().to_string();
+
+    let result = with_allocation_budget(1 << 20, || {
+        let mut methods = Vec::new();
+        reader.file_compression_methods(&name, &mut methods)
+    });
+
+    assert!(
+        result.is_ok(),
+        "the name lookup must succeed, got {result:?}"
+    );
+}
+
+/// An archive whose header of `size` bytes is encoded with COPY.
+fn copy_encoded_header_archive(size: usize) -> Vec<u8> {
+    let mut packed = vec![0x01, 0x00]; // kHeader, header end
+    packed.resize(size, 0x00);
+    let mut nh = vec![0x17, 0x06, 0x00, 0x01, 0x09]; // kEncodedHeader, kPackInfo, one stream
+    write_number(&mut nh, size as u64);
+    nh.extend_from_slice(&[
+        0x00, // pack info end
+        0x07, 0x0B, 0x01, 0x00, // kUnpackInfo, kFolder, one block, external
+        0x01, 0x01, 0x00, // one coder: COPY
+        0x0C, // kCodersUnpackSize
+    ]);
+    write_number(&mut nh, size as u64);
+    nh.extend_from_slice(&[0x00, 0x00]); // unpack info end, streams info end
+    raw_7z_exact(&packed, &nh)
+}
+
+/// An archive whose encoded header stores `decoded` with COPY. The streams info of the encoded
+/// header declares `extra_pack_streams` empty pack streams after the one of the header and is
+/// followed by `padding` bytes.
+fn copy_encoded_header_archive_with(
+    decoded: &[u8],
+    extra_pack_streams: usize,
+    padding: usize,
+) -> Vec<u8> {
+    let mut nh = vec![0x17, 0x06, 0x00]; // kEncodedHeader, kPackInfo, pack_pos
+    write_number(&mut nh, 1 + extra_pack_streams as u64);
+    nh.push(0x09); // kSize
+    write_number(&mut nh, decoded.len() as u64);
+    nh.resize(nh.len() + extra_pack_streams, 0x00);
+    nh.extend_from_slice(&[
+        0x00, // pack info end
+        0x07, 0x0B, 0x01, 0x00, // kUnpackInfo, kFolder, one block, external
+        0x01, 0x01, 0x00, // one coder: COPY
+        0x0C, // kCodersUnpackSize
+    ]);
+    write_number(&mut nh, decoded.len() as u64);
+    nh.extend_from_slice(&[0x00, 0x00]); // unpack info end, streams info end
+    nh.resize(nh.len() + padding, 0x00);
+    raw_7z_exact(decoded, &nh)
+}
+
+/// The encoded header of 600 KiB and the decoded header of 600 KiB each fit a memory limit of
+/// 1 MiB. The encoded header is freed before the decoded header is read.
+#[test]
+fn encoded_header_buffer_is_freed_before_the_decoded_header() {
+    let mut decoded = vec![0x01, 0x00]; // kHeader, header end
+    decoded.resize(600 << 10, 0x00);
+    let bytes = copy_encoded_header_archive_with(&decoded, 0, 600 << 10);
+
+    let result = Archive::read_with_memory_limit(&mut Cursor::new(bytes), &Password::empty(), 1024);
+
+    assert!(result.is_ok(), "{:?}", result.map(|_| ()));
+}
+
+/// The streams info of an encoded header declares 100,000 pack streams. They are freed with
+/// the encoded header, and the decoded header opens under the limit it needs alone.
+#[test]
+fn encoded_header_streams_are_freed_before_the_decoded_header() {
+    let decoded = many_entries_header(200_000);
+    let limit_kb =
+        smallest_archive_memory_limit_kb(&copy_encoded_header_archive_with(&decoded, 0, 0));
+    let bytes = copy_encoded_header_archive_with(&decoded, 100_000, 0);
+
+    let result =
+        Archive::read_with_memory_limit(&mut Cursor::new(bytes), &Password::empty(), limit_kb);
+
+    assert!(result.is_ok(), "{:?}", result.map(|_| ()));
+}
+
+/// A decoded header of 600 KiB fits a memory limit of 1 MiB. Its buffer must not grow past
+/// the header.
+#[test]
+fn decoded_header_buffer_holds_the_header_size() {
+    let mut source = Cursor::new(copy_encoded_header_archive(600 << 10));
+
+    let result = with_allocation_budget(900 << 10, || {
+        Archive::read_with_memory_limit(&mut source, &Password::empty(), 1024).map(|_| ())
+    });
+
+    assert!(
+        result.is_ok(),
+        "the decoded header must fit, got {result:?}"
+    );
+}
+
+/// A decoded header of 8 MiB with no entries exceeds the header size an entry limit of 10
+/// allows. The entry limit must reject the header before it is decoded.
+#[cfg(feature = "util")]
+#[test]
+fn entry_limit_bounds_the_decoded_header() {
+    let source = Cursor::new(copy_encoded_header_archive(8 << 20));
+    let dest = tempfile::tempdir().unwrap();
+    let limits = sevenz_rust2::ExtractLimits::new().max_entries(10);
+
+    let result = with_allocation_budget(4 << 20, || {
+        sevenz_rust2::decompress_with_limits(source, dest.path(), limits)
+    });
+
+    assert!(
+        matches!(&result, Err(sevenz_rust2::Error::Other(message)) if message.contains("entry limit")),
+        "the entry limit must reject the header, got {result:?}"
+    );
+}
+
+/// An archive without entries has an encoded header with one block and one pack stream. An
+/// entry limit of 0 must accept it.
+#[cfg(feature = "util")]
+#[test]
+fn entry_limit_of_zero_accepts_an_encoded_header() {
+    let source = Cursor::new(copy_encoded_header_archive(64));
+    let dest = tempfile::tempdir().unwrap();
+    let limits = sevenz_rust2::ExtractLimits::new().max_entries(0);
+
+    let result = sevenz_rust2::decompress_with_limits(source, dest.path(), limits);
+
+    assert!(result.is_ok(), "got {result:?}");
+}
+
+/// Each header of 200 KB declares 200,000 blocks, pack streams or sub-streams. A valid archive
+/// has no more of them than it has entries. The entry limit must reject the archive before
+/// they are allocated.
+#[cfg(feature = "util")]
+#[test]
+fn entry_limit_covers_the_streams_of_the_header() {
+    for (name, header) in [
+        ("blocks", many_blocks_header(200_000)),
+        ("pack streams", many_pack_crcs_header(200_000)),
+        ("sub-streams", many_sub_streams_header(200_000)),
+    ] {
+        let source = Cursor::new(raw_7z_exact(&[0x00], &header));
+        let dest = tempfile::tempdir().unwrap();
+        let limits = sevenz_rust2::ExtractLimits::new().max_entries(10);
+
+        let result = with_allocation_budget(1 << 20, || {
+            sevenz_rust2::decompress_with_limits(source, dest.path(), limits)
+        });
+
+        assert!(
+            matches!(
+                result,
+                Err(sevenz_rust2::Error::EntryLimitExceeded { max: 10, .. })
+            ),
+            "the entry limit must reject the {name}, got {result:?}"
+        );
+    }
+}
+
+/// Returns `len` pseudo-random bytes, which compress to about their size.
+#[cfg(feature = "compress")]
+fn random_bytes(len: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+/// Returns an archive with one entry of `data` compressed with `method`.
+#[cfg(feature = "compress")]
+fn archive_of(method: sevenz_rust2::EncoderConfiguration, data: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut writer = sevenz_rust2::ArchiveWriter::new(Cursor::new(&mut bytes)).unwrap();
+    writer.set_content_methods(vec![method]);
+    writer
+        .push_archive_entry(sevenz_rust2::ArchiveEntry::new_file("a"), Some(data))
+        .unwrap();
+    writer.finish().unwrap();
+    bytes
+}
+
+/// Returns the peak of live bytes in KiB while the entries of the archive `bytes` decode.
+#[cfg(all(any(feature = "brotli", feature = "lz4"), feature = "compress"))]
+fn decode_peak_kb(bytes: &[u8]) -> usize {
+    let mut reader = ArchiveReader::new(Cursor::new(bytes), Password::empty()).unwrap();
+    reader.set_thread_count(1);
+    let (result, peak) = with_peak_allocation(|| {
+        reader.for_each_entries(|_, data| {
+            std::io::copy(data, &mut std::io::sink())?;
+            Ok(true)
+        })
+    });
+    result.unwrap();
+    peak >> 10
+}
+
+/// A stream of eight zstdmt Brotli frames decodes in the memory of one frame.
+#[cfg(all(feature = "brotli", feature = "compress"))]
+#[test]
+fn brotli_frames_are_decoded_one_after_another() {
+    use sevenz_rust2::encoder_options::BrotliOptions;
+
+    let options = || BrotliOptions::from_quality_window(5, 20).with_skippable_frame_size(256 << 10);
+    let one = decode_peak_kb(&archive_of(options().into(), &random_bytes(256 << 10)));
+    let eight = decode_peak_kb(&archive_of(options().into(), &random_bytes(2 << 20)));
+
+    assert!(
+        eight <= one + 64,
+        "one frame needs {one} KiB, eight frames need {eight} KiB"
+    );
+}
+
+/// A stream of two zstdmt LZ4 frames decodes in the memory of one frame.
+#[cfg(all(feature = "lz4", feature = "compress"))]
+#[test]
+fn lz4_frames_are_decoded_one_after_another() {
+    use sevenz_rust2::encoder_options::Lz4Options;
+
+    let options = || Lz4Options::default().with_skippable_frame_size(1 << 20);
+    let one = decode_peak_kb(&archive_of(options().into(), &random_bytes(1 << 20)));
+    let two = decode_peak_kb(&archive_of(options().into(), &random_bytes(2 << 20)));
+
+    assert!(
+        two <= one + 16,
+        "one frame needs {one} KiB, two frames need {two} KiB"
+    );
+}
+
+/// 50,000 entries without names open under the smallest limit that admits them. Their name
+/// index needs 8 bytes for each entry, more than the header buffer that was freed. The index
+/// must not exceed the limit.
+#[test]
+fn memory_limit_covers_the_name_index() {
+    let num_files = 50_000;
+    let header = entries_header(num_files, &[]);
+    let limit_kb = smallest_memory_limit_kb(&header);
+    let source = Cursor::new(raw_7z_exact(&[], &header));
+    let mut reader =
+        ArchiveReader::new_with_memory_limit(source, Password::empty(), limit_kb).unwrap();
+
+    let result = reader.read_file("a");
+
+    assert!(
+        matches!(result, Err(sevenz_rust2::Error::MaxMemLimited { .. })),
+        "{result:?}"
+    );
+}
+
+/// An LZMA or LZMA2 coder with a dictionary of 64 MiB decodes 4 KiB of data. It needs memory
+/// for the data and fits a limit of 1 MiB.
+#[cfg(feature = "compress")]
+#[test]
+fn lzma_dictionary_larger_than_the_data_fits_a_smaller_limit() {
+    use sevenz_rust2::encoder_options::{Lzma2Options, LzmaOptions};
+
+    let mut lzma = LzmaOptions::default();
+    lzma.set_dictionary_size(64 << 20);
+    let mut lzma2 = Lzma2Options::default();
+    lzma2.set_dictionary_size(64 << 20);
+    let data = random_bytes(4096);
+
+    for (name, method) in [("LZMA", lzma.into()), ("LZMA2", lzma2.into())] {
+        let bytes = archive_of(method, &data);
+        let mut reader =
+            ArchiveReader::new_with_memory_limit(Cursor::new(&bytes), Password::empty(), 1024)
+                .unwrap();
+
+        let result = reader.read_file("a");
+
+        assert_eq!(result.ok().as_deref(), Some(&data[..]), "{name}");
+    }
 }

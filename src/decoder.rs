@@ -1,4 +1,4 @@
-use std::{io, io::Read};
+use std::{cell::Cell, io, io::Read};
 
 #[cfg(feature = "bzip2")]
 use bzip2::read::BzDecoder;
@@ -18,9 +18,23 @@ use ppmd_rust::{
 use crate::codec::brotli::BrotliDecoder;
 #[cfg(feature = "lz4")]
 use crate::codec::lz4::Lz4Decoder;
+#[cfg(feature = "zstd")]
+use crate::codec::zstd::ZstdReader;
 #[cfg(feature = "aes256")]
 use crate::encryption::Aes256Sha256Decoder;
 use crate::{ByteReader, Password, archive::EncoderMethod, block::Coder, error::Error};
+
+/// The memory of a BZIP2 decoder in KiB: 100 kB and four bytes for each byte of the largest
+/// block of 900 kB.
+#[cfg(feature = "bzip2")]
+const BZIP2_MEMORY_KB: usize = 3_700_000usize.div_ceil(1024);
+/// The memory of a DEFLATE decoder in KiB: the window and the input buffer.
+#[cfg(feature = "deflate")]
+const DEFLATE_MEMORY_KB: usize = 64;
+/// The memory of an LZ4 decoder in KiB: an input and an output block of 8 MiB for a legacy
+/// frame, and the window.
+#[cfg(feature = "lz4")]
+const LZ4_MEMORY_KB: usize = 2 * 8 * 1024 + 64;
 
 #[cfg(any(feature = "ppmd", feature = "aes256"))]
 pub struct OutputBoundReader<R> {
@@ -68,7 +82,7 @@ pub enum Decoder<R: Read> {
     #[cfg(feature = "lz4")]
     Lz4(Lz4Decoder<R>),
     #[cfg(feature = "zstd")]
-    Zstd(zstd::Decoder<'static, std::io::BufReader<R>>),
+    Zstd(Box<ZstdReader<R>>),
     #[cfg(feature = "aes256")]
     Aes256Sha256(Box<OutputBoundReader<Aes256Sha256Decoder<R>>>),
 }
@@ -100,12 +114,129 @@ impl<R: Read> Read for Decoder<R> {
     }
 }
 
+/// The dictionaries and models of one block use at most this many times the memory limit
+/// together. A BCJ2 block of 7-Zip decodes four packed streams.
+const BLOCK_DICTIONARIES: usize = 4;
+/// The fixed buffers of the decoders of one block in KiB, unless the dictionaries of the block
+/// may use more. A BCJ2 coder with an LZ4 decoder on each of its four inputs needs 66 MiB.
+const BLOCK_BUFFERS_KB: usize = 96 * 1024;
+/// The memory of a BCJ2 decoder in KiB: a buffer of 256 KiB for each of its four inputs.
+const BCJ2_MEMORY_KB: usize = 1024;
+
+/// The memory budget of the decoders of one block, which are alive together. The dictionary
+/// or model of each decoder fits the memory limit. The dictionaries together and the fixed
+/// buffers of the decoders together have separate bounds for the block.
+pub(crate) struct DecoderMemory {
+    limit_kb: usize,
+    max_dictionaries_kb: usize,
+    max_buffers_kb: usize,
+    dictionaries_kb: Cell<usize>,
+    buffers_kb: Cell<usize>,
+}
+
+impl DecoderMemory {
+    /// Creates the budget of a block of entries.
+    pub(crate) fn new(limit_kb: usize) -> Self {
+        let max_dictionaries_kb = limit_kb.saturating_mul(BLOCK_DICTIONARIES);
+        Self::with_bounds(
+            limit_kb,
+            max_dictionaries_kb,
+            BLOCK_BUFFERS_KB.max(max_dictionaries_kb),
+        )
+    }
+
+    /// Creates the budget of the block of an encoded header. Its decoders together fit the
+    /// limit.
+    pub(crate) fn for_header(limit_kb: usize) -> Self {
+        Self::with_bounds(limit_kb, limit_kb, limit_kb)
+    }
+
+    fn with_bounds(limit_kb: usize, max_dictionaries_kb: usize, max_buffers_kb: usize) -> Self {
+        Self {
+            limit_kb,
+            max_dictionaries_kb,
+            max_buffers_kb,
+            dictionaries_kb: Cell::new(0),
+            buffers_kb: Cell::new(0),
+        }
+    }
+
+    fn is_limited(&self) -> bool {
+        self.limit_kb < crate::reader::MAX_MEM_LIMIT_KB
+    }
+
+    /// Charges a dictionary or model of `kb` KiB.
+    fn charge_dictionary(&self, kb: usize) -> Result<(), Error> {
+        if !self.is_limited() {
+            return Ok(());
+        }
+        if kb > self.limit_kb {
+            return Err(Error::MaxMemLimited {
+                max_kb: self.limit_kb,
+                actaul_kb: kb,
+            });
+        }
+        Self::charge(&self.dictionaries_kb, kb, self.max_dictionaries_kb)
+    }
+
+    /// Charges fixed buffers of `kb` KiB.
+    pub(crate) fn charge_buffers(&self, kb: usize) -> Result<(), Error> {
+        if !self.is_limited() {
+            return Ok(());
+        }
+        Self::charge(&self.buffers_kb, kb, self.max_buffers_kb)
+    }
+
+    /// Charges `kb` KiB to `used`, which holds at most `max_kb`.
+    fn charge(used: &Cell<usize>, kb: usize, max_kb: usize) -> Result<(), Error> {
+        let used_kb = used.get().saturating_add(kb);
+        if used_kb > max_kb {
+            return Err(Error::MaxMemLimited {
+                max_kb,
+                actaul_kb: used_kb,
+            });
+        }
+        used.set(used_kb);
+        Ok(())
+    }
+
+    /// Charges the dictionary memory a decoder whose window is known only from its input may
+    /// use, and returns it. Without a limit it returns `None`.
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    fn charge_window(&self) -> Result<Option<usize>, Error> {
+        if !self.is_limited() {
+            return Ok(None);
+        }
+        let max_window_kb = self
+            .limit_kb
+            .min(self.max_dictionaries_kb - self.dictionaries_kb.get());
+        self.charge_dictionary(max_window_kb)?;
+        Ok(Some(max_window_kb))
+    }
+}
+
+/// Returns the part of a dictionary of `dict_size` bytes that `uncompressed_len` bytes of
+/// data use, at least the smallest dictionary. A length above `u64::MAX / 2` is unknown.
+fn used_dict_size(dict_size: u32, uncompressed_len: u64) -> u32 {
+    let dict_size = if uncompressed_len <= u64::MAX / 2 {
+        dict_size.min(u32::try_from(uncompressed_len).unwrap_or(u32::MAX))
+    } else {
+        dict_size
+    };
+    dict_size.max(lzma_rust2::DICT_SIZE_MIN)
+}
+
+/// Charges the fixed buffers of a BCJ2 decoder.
+pub(crate) fn charge_bcj2(memory: &DecoderMemory) -> Result<(), Error> {
+    memory.charge_buffers(BCJ2_MEMORY_KB)
+}
+
 pub fn add_decoder<I: Read>(
     input: I,
     uncompressed_len: u64,
     coder: &Coder,
     #[allow(unused)] password: &Password,
-    max_mem_limit_kb: usize,
+    memory: &DecoderMemory,
     threads: u32,
 ) -> Result<Decoder<I>, Error> {
     let method = EncoderMethod::by_id(coder.encoder_method_id());
@@ -126,15 +257,12 @@ pub fn add_decoder<I: Read>(
             }
             let dict_size = get_lzma_dic_size(coder)?;
             let props = coder.properties[0];
-            let mem_size = lzma_get_memory_usage_by_props(dict_size, props)
-                .map_err(|e| Error::bad_password(e, !password.is_empty()))?
-                as usize;
-            if mem_size > max_mem_limit_kb {
-                return Err(Error::MaxMemLimited {
-                    max_kb: max_mem_limit_kb,
-                    actaul_kb: mem_size,
-                });
-            }
+            // The reader sizes its dictionary to the data it decodes.
+            let mem_size =
+                lzma_get_memory_usage_by_props(used_dict_size(dict_size, uncompressed_len), props)
+                    .map_err(|e| Error::bad_password(e, !password.is_empty()))?
+                    as usize;
+            memory.charge_dictionary(mem_size)?;
             let mut lz =
                 LzmaReader::new_with_props(input, uncompressed_len, props, dict_size, None)
                     .map_err(|e| Error::bad_password(e, !password.is_empty()))?;
@@ -148,16 +276,13 @@ pub fn add_decoder<I: Read>(
             Ok(Decoder::Lzma(Box::new(lz)))
         }
         EncoderMethod::ID_LZMA2 => {
-            let dic_size = get_lzma2_dic_size(coder)?;
+            let dic_size = used_dict_size(get_lzma2_dic_size(coder)?, uncompressed_len);
             let mem_size = lzma2_get_memory_usage(dic_size) as usize;
-            if mem_size > max_mem_limit_kb {
-                return Err(Error::MaxMemLimited {
-                    max_kb: max_mem_limit_kb,
-                    actaul_kb: mem_size,
-                });
-            }
+            memory.charge_dictionary(mem_size)?;
 
-            let lz = if threads < 2 {
+            // The multi-threaded reader decodes each work unit into one buffer, and the
+            // archive picks the size of a work unit. Only one thread decodes under a limit.
+            let lz = if threads < 2 || memory.is_limited() {
                 Decoder::Lzma2(Box::new(Lzma2Reader::new(input, dic_size, None)))
             } else {
                 Decoder::Lzma2Mt(Box::new(Lzma2ReaderMt::new(input, dic_size, None, threads)))
@@ -167,7 +292,7 @@ pub fn add_decoder<I: Read>(
         }
         #[cfg(feature = "ppmd")]
         EncoderMethod::ID_PPMD => {
-            let (order, memory_size) = get_ppmd_order_memory_size(coder, max_mem_limit_kb)?;
+            let (order, memory_size) = get_ppmd_order_memory_size(coder, memory)?;
             let ppmd = Ppmd7Decoder::new(input, order, memory_size).map_err(ppmd_error)?;
             // PPMd7 streams may omit an end marker and therefore intrinsically
             // require the folder size for framing. CRC and block validation
@@ -179,29 +304,40 @@ pub fn add_decoder<I: Read>(
         }
         #[cfg(feature = "brotli")]
         EncoderMethod::ID_BROTLI => {
-            let de = BrotliDecoder::new(input, 4096)?;
+            // The window of a stream is its dictionary. The decoder checks the window of each
+            // stream against the dictionary memory it may use.
+            let max_window_kb = memory.charge_window()?;
+            let de = BrotliDecoder::new(input, 4096, max_window_kb)?;
             Ok(Decoder::Brotli(Box::new(de)))
         }
         #[cfg(feature = "bzip2")]
         EncoderMethod::ID_BZIP2 => {
+            memory.charge_buffers(BZIP2_MEMORY_KB)?;
             let de = BzDecoder::new(input);
             Ok(Decoder::Bzip2(de))
         }
         #[cfg(feature = "deflate")]
         EncoderMethod::ID_DEFLATE => {
+            memory.charge_buffers(DEFLATE_MEMORY_KB)?;
             let buf_read = std::io::BufReader::new(input);
             let de = DeflateDecoder::new(buf_read);
             Ok(Decoder::Deflate(de))
         }
         #[cfg(feature = "lz4")]
         EncoderMethod::ID_LZ4 => {
+            memory.charge_buffers(LZ4_MEMORY_KB)?;
             let de = Lz4Decoder::new(input)?;
             Ok(Decoder::Lz4(de))
         }
         #[cfg(feature = "zstd")]
         EncoderMethod::ID_ZSTD => {
-            let zs = zstd::Decoder::new(input)?;
-            Ok(Decoder::Zstd(zs))
+            // The window of a frame is its dictionary. The reader checks the window of each
+            // frame against the dictionary memory this decoder may use.
+            let max_window_kb = memory.charge_window()?;
+            Ok(Decoder::Zstd(Box::new(ZstdReader::new(
+                input,
+                max_window_kb,
+            )?)))
         }
         EncoderMethod::ID_BCJ_X86 => {
             let de = BcjReader::new_x86(input, 0);
@@ -287,7 +423,7 @@ fn ppmd_error(err: ppmd_rust::Error) -> Error {
 }
 
 #[cfg(feature = "ppmd")]
-fn get_ppmd_order_memory_size(coder: &Coder, max_mem_limit_kb: usize) -> Result<(u32, u32), Error> {
+fn get_ppmd_order_memory_size(coder: &Coder, memory: &DecoderMemory) -> Result<(u32, u32), Error> {
     if coder.properties.len() < 5 {
         return Err(Error::other("PPMD properties too short"));
     }
@@ -319,13 +455,7 @@ fn get_ppmd_order_memory_size(coder: &Coder, max_mem_limit_kb: usize) -> Result<
         ));
     }
 
-    let memory_size_kb = memory_size.div_ceil(1024) as usize;
-    if memory_size_kb > max_mem_limit_kb {
-        return Err(Error::MaxMemLimited {
-            max_kb: max_mem_limit_kb,
-            actaul_kb: memory_size_kb,
-        });
-    }
+    memory.charge_dictionary(memory_size.div_ceil(1024) as usize)?;
 
     Ok((order, memory_size))
 }
@@ -372,13 +502,36 @@ mod tests {
         let coder = coder(EncoderMethod::ID_LZMA, vec![93, 0, 0, 0, 0x10]);
         let result = add_decoder(
             Cursor::new(Vec::<u8>::new()),
-            1,
+            1 << 40,
             &coder,
             &Password::empty(),
-            1024,
+            &DecoderMemory::new(1024),
             1,
         );
         assert!(matches!(result, Err(Error::MaxMemLimited { .. })));
+    }
+
+    /// An LZMA2 coder that declares no output decodes an uncompressed chunk of 5 bytes with the
+    /// smallest dictionary.
+    #[test]
+    fn lzma2_coder_without_output_decodes_with_the_smallest_dictionary() {
+        let coder = coder(EncoderMethod::ID_LZMA2, vec![40]);
+        // An uncompressed chunk with a dictionary reset, 5 bytes, then the end marker.
+        let stream = vec![0x01, 0x00, 0x04, 1, 2, 3, 4, 5, 0x00];
+        let mut decoder = add_decoder(
+            Cursor::new(stream),
+            0,
+            &coder,
+            &Password::empty(),
+            &DecoderMemory::new(1024),
+            1,
+        )
+        .unwrap();
+
+        let mut output = Vec::new();
+        decoder.read_to_end(&mut output).unwrap();
+
+        assert_eq!(output, [1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -386,13 +539,280 @@ mod tests {
         let coder = coder(EncoderMethod::ID_LZMA2, vec![40]);
         let result = add_decoder(
             Cursor::new(Vec::<u8>::new()),
-            1,
+            1 << 40,
             &coder,
             &Password::empty(),
-            1024,
+            &DecoderMemory::new(1024),
             1,
         );
         assert!(matches!(result, Err(Error::MaxMemLimited { .. })));
+    }
+
+    #[test]
+    fn lzma2_decodes_with_one_thread_under_a_memory_limit() {
+        let coder = coder(EncoderMethod::ID_LZMA2, vec![0]);
+        for (limit, threaded) in [(1024, false), (crate::reader::MAX_MEM_LIMIT_KB, true)] {
+            let result = add_decoder(
+                Cursor::new(Vec::<u8>::new()),
+                1,
+                &coder,
+                &Password::empty(),
+                &DecoderMemory::new(limit),
+                4,
+            );
+            assert_eq!(
+                matches!(result, Ok(Decoder::Lzma2Mt(_))),
+                threaded,
+                "memory limit {limit} KiB"
+            );
+        }
+    }
+
+    /// Returns `len` pseudo-random bytes, which keep the window of a zstd frame in use.
+    #[cfg(feature = "zstd")]
+    fn random_bytes(len: usize) -> Vec<u8> {
+        let mut state = 0x2545F491u32;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// Returns a zstd frame of `data`. A frame with its content size has a window of that
+    /// size. A frame without it has a window of `2^window_log`.
+    #[cfg(feature = "zstd")]
+    fn zstd_frame(data: &[u8], content_size: bool, window_log: u32) -> Vec<u8> {
+        let mut encoder = zstd::Encoder::new(Vec::new(), 1).unwrap();
+        if content_size {
+            encoder
+                .set_pledged_src_size(Some(data.len() as u64))
+                .unwrap();
+        } else {
+            encoder.include_contentsize(false).unwrap();
+        }
+        encoder.window_log(window_log).unwrap();
+        std::io::Write::write_all(&mut encoder, data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// Decodes `frames` under a memory limit of `limit_kb`.
+    #[cfg(feature = "zstd")]
+    fn decode_zstd(frames: &[u8], limit_kb: usize) -> (Vec<u8>, Result<usize, Error>) {
+        let mut decoder = add_decoder(
+            Cursor::new(frames.to_vec()),
+            0,
+            &coder(EncoderMethod::ID_ZSTD, Vec::new()),
+            &Password::empty(),
+            &DecoderMemory::new(limit_kb),
+            1,
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        let result = decoder.read_to_end(&mut output).map_err(Error::from);
+        (output, result)
+    }
+
+    /// A frame of 3 MiB with its content size has a window of 3 MiB, which fits a limit of
+    /// 3 MiB and exceeds a limit of 1 KiB less.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_window_of_a_frame_is_compared_to_the_limit() {
+        let data = random_bytes(3 << 20);
+        let frame = zstd_frame(&data, true, 22);
+
+        let (output, result) = decode_zstd(&frame, 3072);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(output, data);
+
+        let (_, result) = decode_zstd(&frame, 3071);
+        assert!(
+            matches!(
+                result,
+                Err(Error::MaxMemLimited {
+                    max_kb: 3071,
+                    actaul_kb: 3072
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// A frame of zstd v0.7 or older declares its window in another format. Under a limit the
+    /// frame is rejected before it is decoded.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn legacy_zstd_frame_is_rejected_under_a_limit() {
+        for magic in [0xFD2FB51Eu32, 0xFD2FB522, 0xFD2FB527] {
+            let mut frame = magic.to_le_bytes().to_vec();
+            frame.extend_from_slice(&[0x00; 16]);
+
+            let (_, result) = decode_zstd(&frame, 1024);
+
+            assert!(
+                matches!(result, Err(Error::Unsupported(_))),
+                "magic {magic:#X}: {result:?}"
+            );
+        }
+    }
+
+    /// Other dictionaries of the block use 3.5 MiB of the 4 MiB they may use together under a
+    /// limit of 1 MiB. A frame with a window of 256 KiB fits the rest.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_window_fits_the_rest_of_the_block() {
+        let data = random_bytes(256 << 10);
+        let frame = zstd_frame(&data, true, 18);
+        let memory = DecoderMemory::new(1024);
+        memory.charge_dictionary(1024).unwrap();
+        memory.charge_dictionary(1024).unwrap();
+        memory.charge_dictionary(1024).unwrap();
+        memory.charge_dictionary(512).unwrap();
+
+        let mut decoder = add_decoder(
+            Cursor::new(frame),
+            0,
+            &coder(EncoderMethod::ID_ZSTD, Vec::new()),
+            &Password::empty(),
+            &memory,
+            1,
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        decoder.read_to_end(&mut output).unwrap();
+
+        assert_eq!(output, data);
+    }
+
+    /// The second frame has a larger window than the first one. Each frame must fit the limit.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_window_of_each_frame_is_compared_to_the_limit() {
+        let first = random_bytes(1 << 20);
+        let mut frames = zstd_frame(&first, false, 20);
+        frames.extend(zstd_frame(&random_bytes(3 << 20), false, 22));
+
+        let (output, result) = decode_zstd(&frames, 2048);
+
+        assert!(output.starts_with(&first));
+        assert!(
+            matches!(
+                result,
+                Err(Error::MaxMemLimited {
+                    max_kb: 2048,
+                    actaul_kb: 4096
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// Returns a Brotli stream of `data` with a window of `2^window_bits`. A window above 24
+    /// bits needs the large window format.
+    #[cfg(feature = "brotli")]
+    fn brotli_stream(data: &[u8], window_bits: i32) -> Vec<u8> {
+        let params = brotli::enc::BrotliEncoderParams {
+            quality: 5,
+            lgwin: window_bits,
+            large_window: window_bits > 24,
+            ..Default::default()
+        };
+        let mut output = Vec::new();
+        {
+            let mut writer = brotli::CompressorWriter::with_params(&mut output, 4096, &params);
+            std::io::Write::write_all(&mut writer, data).unwrap();
+        }
+        output
+    }
+
+    /// Decodes a Brotli `stream` under a memory limit of `limit_kb`.
+    #[cfg(feature = "brotli")]
+    fn decode_brotli(stream: &[u8], limit_kb: usize) -> Result<Vec<u8>, Error> {
+        let mut decoder = add_decoder(
+            Cursor::new(stream.to_vec()),
+            0,
+            &coder(EncoderMethod::ID_BROTLI, Vec::new()),
+            &Password::empty(),
+            &DecoderMemory::new(limit_kb),
+            1,
+        )?;
+        let mut output = Vec::new();
+        decoder.read_to_end(&mut output)?;
+        Ok(output)
+    }
+
+    /// The window of a Brotli stream is its dictionary and must fit the limit, in the standard
+    /// and in the large window format.
+    #[cfg(feature = "brotli")]
+    #[test]
+    fn brotli_window_is_compared_to_the_limit() {
+        let data = vec![7u8; 1000];
+        for (window_bits, window_kb) in [(22, 4096), (26, 65536)] {
+            let stream = brotli_stream(&data, window_bits);
+            assert!(
+                matches!(decode_brotli(&stream, window_kb), Ok(output) if output == data),
+                "window of 2^{window_bits}"
+            );
+            let result = decode_brotli(&stream, window_kb - 1);
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::MaxMemLimited { max_kb, actaul_kb })
+                        if max_kb == window_kb - 1 && actaul_kb == window_kb
+                ),
+                "window of 2^{window_bits}: {result:?}"
+            );
+        }
+    }
+
+    /// A decoder with fixed buffers fits any memory limit. The fixed buffers of a block have
+    /// their own bound, which grows with a limit whose dictionaries may use more.
+    #[test]
+    fn fixed_decoder_buffers_are_bounded_for_the_block() {
+        let methods: &[&[u8]] = &[
+            #[cfg(feature = "bzip2")]
+            EncoderMethod::ID_BZIP2,
+            #[cfg(feature = "deflate")]
+            EncoderMethod::ID_DEFLATE,
+            #[cfg(feature = "lz4")]
+            EncoderMethod::ID_LZ4,
+        ];
+        for &method in methods {
+            let add = |memory: &DecoderMemory| {
+                add_decoder(
+                    Cursor::new(Vec::<u8>::new()),
+                    1,
+                    &coder(method, Vec::new()),
+                    &Password::empty(),
+                    memory,
+                    1,
+                )
+            };
+            assert!(
+                !matches!(
+                    add(&DecoderMemory::new(1)),
+                    Err(Error::MaxMemLimited { .. })
+                ),
+                "method {method:?}"
+            );
+
+            let memory = DecoderMemory::new(1);
+            memory.charge_buffers(BLOCK_BUFFERS_KB).unwrap();
+            assert!(
+                matches!(add(&memory), Err(Error::MaxMemLimited { .. })),
+                "method {method:?}"
+            );
+
+            let memory = DecoderMemory::new(BLOCK_BUFFERS_KB);
+            memory.charge_buffers(BLOCK_BUFFERS_KB).unwrap();
+            assert!(
+                !matches!(add(&memory), Err(Error::MaxMemLimited { .. })),
+                "method {method:?}"
+            );
+        }
     }
 
     #[cfg(feature = "ppmd")]
@@ -406,10 +826,10 @@ mod tests {
                 .collect(),
         );
         assert!(matches!(
-            get_ppmd_order_memory_size(&coder, 1024),
+            get_ppmd_order_memory_size(&coder, &DecoderMemory::new(1024)),
             Err(Error::MaxMemLimited { .. })
         ));
-        assert!(get_ppmd_order_memory_size(&coder, 2048).is_ok());
+        assert!(get_ppmd_order_memory_size(&coder, &DecoderMemory::new(2048)).is_ok());
     }
 
     #[cfg(feature = "compress")]
@@ -435,7 +855,7 @@ mod tests {
                 data.len() as u64,
                 &coder,
                 &Password::empty(),
-                usize::MAX,
+                &DecoderMemory::new(usize::MAX),
                 1,
             )
             .unwrap();
@@ -449,7 +869,7 @@ mod tests {
                 declared_size as u64,
                 &coder,
                 &Password::empty(),
-                usize::MAX,
+                &DecoderMemory::new(usize::MAX),
                 1,
             )
             .unwrap();

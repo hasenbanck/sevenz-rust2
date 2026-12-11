@@ -1,6 +1,5 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     fs::File,
     io,
     io::{Read, Seek, SeekFrom},
@@ -13,10 +12,25 @@ use crc32fast::Hasher;
 use lzma_rust2::filter::bcj2::Bcj2Reader;
 
 use crate::{
-    ByteReader, Password, archive::*, bitset::BitSet, block::*, decoder::add_decoder, error::Error,
+    ByteReader, Password,
+    archive::*,
+    bitset::BitSet,
+    block::*,
+    decoder::{DecoderMemory, add_decoder, charge_bcj2},
+    error::Error,
 };
 
-const MAX_MEM_LIMIT_KB: usize = usize::MAX / 1024;
+pub(crate) const MAX_MEM_LIMIT_KB: usize = usize::MAX / 1024;
+/// The size an inner coder of a block may declare beyond twice the block output.
+const MAX_INNER_CODER_SURPLUS: u64 = 64 * 1024;
+/// The header bytes an entry limit allows for each entry. A name holds at most 32,767 UTF-16
+/// units on Windows.
+const MAX_HEADER_BYTES_PER_ENTRY: usize = 64 * 1024;
+/// The header bytes an entry limit allows in addition to those of the entries.
+const MAX_HEADER_BYTES_BASE: usize = 1024 * 1024;
+/// The memory an entry limit allows the decoders of an encoded header at least. A writer can
+/// choose a dictionary larger than the header.
+const MIN_HEADER_DECODER_BYTES: usize = 64 * 1024 * 1024;
 
 /// Upper bound for eagerly pre-allocating an output buffer from an archive-declared
 /// (untrusted) uncompressed size. The buffer still grows to the real size as data is
@@ -85,7 +99,7 @@ struct CoderGraph<'a, 'r, R> {
     coder_to_stream_map: &'a [usize],
     password: &'a Password,
     thread_count: u32,
-    memory_limit_kb: usize,
+    memory: DecoderMemory,
 }
 
 /// A special reader that shares it's inner reader with other instances and
@@ -462,13 +476,25 @@ impl Archive {
 
     /// Reads archive metadata with a memory limit in KiB.
     ///
-    /// The limit applies separately to header buffers and decoder
-    /// dictionaries/models. It is not a bound on total process memory.
+    /// The limit applies separately to the header with its parsed metadata
+    /// and to each decoder dictionary/model. It is not a bound on total process memory.
     pub fn read_with_memory_limit<R: Read + Seek>(
         reader: &mut R,
         password: &Password,
         memory_limit_kb: usize,
     ) -> Result<Archive, Error> {
+        Self::read_with_limits(reader, password, memory_limit_kb, usize::MAX)
+    }
+
+    /// Reads archive metadata with a memory limit in KiB and a limit on the number of
+    /// entries. The entry limit is checked before the entries are allocated.
+    pub(crate) fn read_with_limits<R: Read + Seek>(
+        reader: &mut R,
+        password: &Password,
+        memory_limit_kb: usize,
+        max_entries: usize,
+    ) -> Result<Archive, Error> {
+        let limits = HeaderLimits::new(memory_limit_kb, max_entries);
         let reader_len = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(0))?;
 
@@ -501,9 +527,9 @@ impl Archive {
         };
         if header_valid {
             let start_header = Self::read_start_header(reader, start_header_crc)?;
-            Self::init_archive(reader, start_header, password, true, 1, memory_limit_kb)
+            Self::init_archive(reader, start_header, password, true, 1, limits)
         } else {
-            Self::try_to_locate_end_header(reader, reader_len, password, 1, memory_limit_kb)
+            Self::try_to_locate_end_header(reader, reader_len, password, 1, limits)
         }
     }
 
@@ -532,11 +558,11 @@ impl Archive {
     fn read_header<R: Read + Seek>(
         header: &mut R,
         archive: &mut Archive,
-        limit: usize,
+        limits: &mut HeaderLimits,
     ) -> Result<(), Error> {
         let mut nid = header.read_u8()?;
         if nid == K_ARCHIVE_PROPERTIES {
-            Self::read_archive_properties(header, limit)?;
+            Self::read_archive_properties(header, limits)?;
             nid = header.read_u8()?;
         }
 
@@ -544,11 +570,11 @@ impl Archive {
             return Err(Error::other("Additional streams unsupported"));
         }
         if nid == K_MAIN_STREAMS_INFO {
-            Self::read_streams_info(header, archive, limit)?;
+            Self::read_streams_info(header, archive, limits)?;
             nid = header.read_u8()?;
         }
         if nid == K_FILES_INFO {
-            Self::read_files_info(header, archive, limit)?;
+            Self::read_files_info(header, archive, limits)?;
             nid = header.read_u8()?;
         } else if !archive.blocks.is_empty() {
             // The stream map is built from the files info. Without it, blocks cannot be
@@ -562,14 +588,16 @@ impl Archive {
         Ok(())
     }
 
-    fn read_archive_properties<R: Read + Seek>(header: &mut R, limit: usize) -> Result<(), Error> {
+    fn read_archive_properties<R: Read + Seek>(
+        header: &mut R,
+        limits: &HeaderLimits,
+    ) -> Result<(), Error> {
         let mut nid = header.read_u8()?;
         while nid != K_END {
             // Bound the skip length against the buffer: an unbounded value cast to `i64`
             // could go negative and seek backwards, re-reading the same bytes forever.
-            let property_size = bounded_count(
+            let property_size = limits.count(
                 read_variable_u64(header)?,
-                limit,
                 "propertySize exceeds the available input",
             )?;
             header.seek(SeekFrom::Current(property_size as i64))?;
@@ -588,7 +616,7 @@ impl Archive {
         reader_len: u64,
         password: &Password,
         thread_count: u32,
-        memory_limit_kb: usize,
+        limits: HeaderLimits,
     ) -> Result<Self, Error> {
         let not_found = || Error::other("Start header corrupt and unable to guess end header");
 
@@ -620,14 +648,7 @@ impl Archive {
             next_header_size,
             next_header_crc: 0,
         };
-        Self::init_archive(
-            reader,
-            start_header,
-            password,
-            false,
-            thread_count,
-            memory_limit_kb,
-        )
+        Self::init_archive(reader, start_header, password, false, thread_count, limits)
     }
 
     fn init_archive<R: Read + Seek>(
@@ -636,7 +657,7 @@ impl Archive {
         password: &Password,
         verify_crc: bool,
         thread_count: u32,
-        memory_limit_kb: usize,
+        mut limits: HeaderLimits,
     ) -> Result<Self, Error> {
         // Bound the declared next-header size against the actual file length before allocating.
         let reader_len = reader.seek(SeekFrom::End(0))?;
@@ -647,13 +668,8 @@ impl Archive {
         }
 
         let next_header_size_int = start_header.next_header_size as usize;
-        let max_header_size = memory_limit_kb.saturating_mul(1024);
-        if next_header_size_int > max_header_size {
-            return Err(Error::MaxMemLimited {
-                max_kb: memory_limit_kb,
-                actaul_kb: next_header_size_int.saturating_add(1023) / 1024,
-            });
-        }
+        limits.check_header_size(next_header_size_int)?;
+        limits.charge(next_header_size_int)?;
 
         // Bound the header position too: `next_header_offset` is an unbounded `u64`, so the
         // addition can overflow (a panic under overflow checks) and any value past the file
@@ -670,57 +686,58 @@ impl Archive {
             return Err(Error::NextHeaderCrcMismatch);
         }
 
-        let mut archive = Archive::default();
+        let mut archive = Archive {
+            memory_limit_kb: limits.memory_limit_kb,
+            ..Archive::default()
+        };
+        // 7-Zip writes no header for an archive without entries.
+        if buf.is_empty() {
+            return Ok(archive);
+        }
         let mut buf_reader = buf.as_slice();
         let mut nid = buf_reader.read_u8()?;
         let mut header = if nid == K_ENCODED_HEADER {
+            limits.len = next_header_size_int;
+            let memory_limit_kb = limits.header_decoder_limit_kb();
             let (mut out_reader, buf_size) = Self::read_encoded_header(
                 &mut buf_reader,
                 reader,
                 &mut archive,
                 password,
-                next_header_size_int,
+                &mut limits,
                 thread_count,
                 memory_limit_kb,
             )?;
-            // Read the decoded header lazily. `take` caps the read at the declared unpack
-            // size and the memory limit, and `read_to_end` grows the buffer only with decoded
-            // data. `read_to_end` grows a buffer past its starting capacity first with an
-            // infallible allocation of twice that capacity and later with fallible ones. A new
-            // buffer starts without capacity, and its infallible growth holds at most 32 bytes.
             buf = Vec::new();
-            let bounded_header_size = buf_size.min((max_header_size as u64).saturating_add(1));
-            (&mut out_reader)
-                .take(bounded_header_size)
-                .read_to_end(&mut buf)
+            limits.release(next_header_size_int);
+            let header_size = usize::try_from(buf_size).unwrap_or(usize::MAX);
+            limits.check_header_size(header_size)?;
+            limits.charge(header_size)?;
+            read_decoded_header(&mut out_reader, header_size, &mut buf)
                 .map_err(|e| Error::bad_password(e, !password.is_empty()))?;
-            if buf.len() > max_header_size {
-                return Err(Error::MaxMemLimited {
-                    max_kb: memory_limit_kb,
-                    actaul_kb: buf.len().saturating_add(1023) / 1024,
-                });
-            }
-            if buf.len() as u64 != buf_size {
+            if buf.len() != header_size {
                 return Err(Error::bad_password(
                     io::Error::from(io::ErrorKind::UnexpectedEof),
                     !password.is_empty(),
                 ));
             }
-            archive = Archive::default();
+            // The decoded header replaces the streams info of the encoded header.
+            drop(out_reader);
+            archive = Archive {
+                memory_limit_kb: limits.memory_limit_kb,
+                ..Archive::default()
+            };
+            limits.reset(buf.len());
             buf_reader = buf.as_slice();
             nid = buf_reader.read_u8()?;
             buf_reader
         } else {
             buf_reader
         };
-        // Upper bound for any header-declared count/size: it can never exceed the number
-        // of bytes in the header buffer, since every counted element consumes at least
-        // one header byte. This kills the "tiny file declares a huge count" OOM vector
-        // without rejecting any legitimate archive.
-        let header_len_bound = header.len();
+        limits.len = header.len();
         let mut header = std::io::Cursor::new(&mut header);
         if nid == K_HEADER {
-            Self::read_header(&mut header, &mut archive, header_len_bound)?;
+            Self::read_header(&mut header, &mut archive, &mut limits)?;
         } else {
             return Err(Error::other("Broken or unsupported archive: no Header"));
         }
@@ -738,11 +755,11 @@ impl Archive {
         reader: &'r mut RI,
         archive: &mut Archive,
         password: &Password,
-        limit: usize,
+        limits: &mut HeaderLimits,
         thread_count: u32,
         memory_limit_kb: usize,
     ) -> Result<(Box<dyn Read + 'r>, u64), Error> {
-        Self::read_streams_info(header, archive, limit)?;
+        Self::read_streams_info(header, archive, limits)?;
         let block = archive
             .blocks
             .first()
@@ -761,22 +778,24 @@ impl Archive {
         let pack_size = archive.pack_sizes[first_pack_stream_index];
         let input_reader = BoundedReader::new(reader, pack_size);
         let mut decoder: Box<dyn Read> = Box::new(input_reader);
+        let memory = DecoderMemory::for_header(memory_limit_kb);
         let mut decoder = if coder_len > 0 {
-            for (index, coder) in block.ordered_coder_iter() {
+            for (position, (index, coder)) in block.ordered_coder_iter().enumerate() {
                 if coder.num_in_streams != 1 || coder.num_out_streams != 1 {
                     return Err(Error::other(
                         "Multi input/output stream coders are not yet supported",
                     ));
                 }
+                let coder_unpack_size = block.get_unpack_size_at_index(index);
                 let next = add_decoder(
                     decoder,
-                    block.get_unpack_size_at_index(index),
+                    coder_unpack_size,
                     coder,
                     password,
-                    memory_limit_kb,
+                    &memory,
                     thread_count,
                 )?;
-                decoder = Box::new(next);
+                decoder = bound_inner_coder(next, coder_unpack_size, position + 1 < coder_len);
             }
             decoder
         } else {
@@ -804,22 +823,22 @@ impl Archive {
     fn read_streams_info<R: Read>(
         header: &mut R,
         archive: &mut Archive,
-        limit: usize,
+        limits: &mut HeaderLimits,
     ) -> Result<(), Error> {
         let mut nid = header.read_u8()?;
         if nid == K_PACK_INFO {
-            Self::read_pack_info(header, archive, limit)?;
+            Self::read_pack_info(header, archive, limits)?;
             nid = header.read_u8()?;
         }
 
         if nid == K_UNPACK_INFO {
-            Self::read_unpack_info(header, archive, limit)?;
+            Self::read_unpack_info(header, archive, limits)?;
             nid = header.read_u8()?;
         } else {
             archive.blocks.clear();
         }
         if nid == K_SUB_STREAMS_INFO {
-            Self::read_sub_streams_info(header, archive, limit)?;
+            Self::read_sub_streams_info(header, archive, limits)?;
             nid = header.read_u8()?;
         }
         if nid != K_END {
@@ -832,14 +851,19 @@ impl Archive {
     fn read_files_info<R: Read + Seek>(
         header: &mut R,
         archive: &mut Archive,
-        limit: usize,
+        limits: &mut HeaderLimits,
     ) -> Result<(), Error> {
-        let num_files = bounded_count(
+        let num_files = limits.count(
             read_variable_u64(header)?,
-            limit,
             "num files exceeds the available input",
         )?;
-        let mut files: Vec<ArchiveEntry> = try_vec(num_files, Default::default())?;
+        if num_files > limits.max_entries {
+            return Err(Error::EntryLimitExceeded {
+                max: limits.max_entries,
+                actual: num_files,
+            });
+        }
+        let mut files: Vec<ArchiveEntry> = limits.vec(num_files, Default::default())?;
 
         let mut is_empty_stream: Option<BitSet> = None;
         // The number of set bits in `is_empty_stream`. A count of the bits on every empty file
@@ -855,7 +879,7 @@ impl Archive {
             let size = read_variable_u64(header)?;
             match prop_type {
                 K_EMPTY_STREAM => {
-                    let bits = read_bits(header, num_files)?;
+                    let bits = read_bits(header, num_files, limits)?;
                     num_empty_streams = bits.len();
                     is_empty_stream = Some(bits);
                 }
@@ -865,7 +889,7 @@ impl Archive {
                             "Header format error: kEmptyStream must appear before kEmptyFile",
                         ));
                     }
-                    is_empty_file = Some(read_bits(header, num_empty_streams)?);
+                    is_empty_file = Some(read_bits(header, num_empty_streams, limits)?);
                 }
                 K_ANTI => {
                     if is_empty_stream.is_none() {
@@ -873,7 +897,7 @@ impl Archive {
                             "Header format error: kEmptyStream must appear before kEmptyFile",
                         ));
                     }
-                    is_anti = Some(read_bits(header, num_empty_streams)?);
+                    is_anti = Some(read_bits(header, num_empty_streams, limits)?);
                 }
                 K_NAME => {
                     let external = header.read_u8()?;
@@ -885,14 +909,11 @@ impl Archive {
                         return Err(Error::other("file names length invalid"));
                     }
 
-                    let size = bounded_count(
-                        size,
-                        limit,
-                        "file names length exceeds the available input",
-                    )?;
+                    let size =
+                        limits.count(size, "file names length exceeds the available input")?;
                     // let mut names = vec![0u8; size - 1];
                     // header.read_exact(&mut names)?;
-                    let names_reader = NamesReader::new(header, size - 1);
+                    let names_reader = NamesReader::new(header, size - 1, limits);
 
                     let mut next_file = 0;
                     for s in names_reader {
@@ -911,7 +932,7 @@ impl Archive {
                     }
                 }
                 K_C_TIME => {
-                    let times_defined = read_all_or_bits(header, num_files)?;
+                    let times_defined = read_all_or_bits(header, num_files, limits)?;
                     let external = header.read_u8()?;
                     if external != 0 {
                         return Err(Error::ExternalUnsupported);
@@ -924,7 +945,7 @@ impl Archive {
                     }
                 }
                 K_A_TIME => {
-                    let times_defined = read_all_or_bits(header, num_files)?;
+                    let times_defined = read_all_or_bits(header, num_files, limits)?;
                     let external = header.read_u8()?;
                     if external != 0 {
                         return Err(Error::ExternalUnsupported);
@@ -937,7 +958,7 @@ impl Archive {
                     }
                 }
                 K_M_TIME => {
-                    let times_defined = read_all_or_bits(header, num_files)?;
+                    let times_defined = read_all_or_bits(header, num_files, limits)?;
                     let external = header.read_u8()?;
                     if external != 0 {
                         return Err(Error::ExternalUnsupported);
@@ -950,7 +971,7 @@ impl Archive {
                     }
                 }
                 K_WIN_ATTRIBUTES => {
-                    let times_defined = read_all_or_bits(header, num_files)?;
+                    let times_defined = read_all_or_bits(header, num_files, limits)?;
                     let external = header.read_u8()?;
                     if external != 0 {
                         return Err(Error::ExternalUnsupported);
@@ -966,19 +987,13 @@ impl Archive {
                 K_DUMMY => {
                     // Bound the skip against the buffer: an unbounded value cast to `i64`
                     // could go negative and seek backwards, re-reading the same bytes forever.
-                    let skip = bounded_count(
-                        size,
-                        limit,
-                        "files-info property size exceeds the available input",
-                    )?;
+                    let skip = limits
+                        .count(size, "files-info property size exceeds the available input")?;
                     header.seek(SeekFrom::Current(skip as i64))?;
                 }
                 _ => {
-                    let skip = bounded_count(
-                        size,
-                        limit,
-                        "files-info property size exceeds the available input",
-                    )?;
+                    let skip = limits
+                        .count(size, "files-info property size exceeds the available input")?;
                     header.seek(SeekFrom::Current(skip as i64))?;
                 }
             };
@@ -1043,16 +1058,16 @@ impl Archive {
         }
         archive.files = files;
 
-        Self::calculate_stream_map(archive)?;
+        Self::calculate_stream_map(archive, limits)?;
         Ok(())
     }
 
-    fn calculate_stream_map(archive: &mut Archive) -> Result<(), Error> {
+    fn calculate_stream_map(archive: &mut Archive, limits: &mut HeaderLimits) -> Result<(), Error> {
         let mut stream_map = StreamMap::default();
 
         let mut next_block_pack_stream_index = 0;
         let num_blocks = archive.blocks.len();
-        stream_map.block_first_pack_stream_index = try_vec(num_blocks, 0)?;
+        stream_map.block_first_pack_stream_index = limits.vec(num_blocks, 0)?;
         for i in 0..num_blocks {
             stream_map.block_first_pack_stream_index[i] = next_block_pack_stream_index;
             // A block's pack-stream span `[first .. first + packed_streams.len())` is later
@@ -1074,7 +1089,7 @@ impl Archive {
         // does not re-sum the preceding blocks every time it opens one, which
         // made extracting an archive of many non-solid blocks quadratic.
         let mut next_sub_stream_index: usize = 0;
-        stream_map.block_first_sub_stream_index = try_vec(num_blocks, 0)?;
+        stream_map.block_first_sub_stream_index = limits.vec(num_blocks, 0)?;
         for i in 0..num_blocks {
             stream_map.block_first_sub_stream_index[i] = next_sub_stream_index;
             next_sub_stream_index = next_sub_stream_index
@@ -1084,7 +1099,7 @@ impl Archive {
 
         let mut next_pack_stream_offset: u64 = 0;
         let num_pack_sizes = archive.pack_sizes.len();
-        stream_map.pack_stream_offsets = try_vec(num_pack_sizes, 0)?;
+        stream_map.pack_stream_offsets = limits.vec(num_pack_sizes, 0)?;
         for i in 0..num_pack_sizes {
             stream_map.pack_stream_offsets[i] = next_pack_stream_offset;
             next_pack_stream_offset = next_pack_stream_offset
@@ -1092,9 +1107,9 @@ impl Archive {
                 .ok_or_else(|| Error::other("pack stream offset overflow"))?;
         }
 
-        stream_map.block_first_file_index = try_vec(num_blocks, 0)?;
-        stream_map.block_end_file_index = try_vec(num_blocks, 0)?;
-        stream_map.file_block_index = try_vec(archive.files.len(), None)?;
+        stream_map.block_first_file_index = limits.vec(num_blocks, 0)?;
+        stream_map.block_end_file_index = limits.vec(num_blocks, 0)?;
+        stream_map.file_block_index = limits.vec(archive.files.len(), None)?;
         let mut next_block_index = 0;
         let mut next_block_unpack_stream_index = 0;
         for i in 0..archive.files.len() {
@@ -1166,17 +1181,17 @@ impl Archive {
     fn read_pack_info<R: Read>(
         header: &mut R,
         archive: &mut Archive,
-        limit: usize,
+        limits: &mut HeaderLimits,
     ) -> Result<(), Error> {
         archive.pack_pos = read_variable_u64(header)?;
-        let num_pack_streams = bounded_count(
+        let num_pack_streams = limits.count(
             read_variable_u64(header)?,
-            limit,
             "num pack streams exceeds the available input",
         )?;
+        limits.check_streams(num_pack_streams, MAX_BLOCK_IN_STREAMS as usize)?;
         let mut nid = header.read_u8()?;
         if nid == K_SIZE {
-            archive.pack_sizes = try_vec(num_pack_streams, 0)?;
+            archive.pack_sizes = limits.vec(num_pack_streams, 0)?;
             for i in 0..archive.pack_sizes.len() {
                 archive.pack_sizes[i] = read_variable_u64(header)?;
             }
@@ -1184,8 +1199,8 @@ impl Archive {
         }
 
         if nid == K_CRC {
-            archive.pack_crcs_defined = read_all_or_bits(header, num_pack_streams)?;
-            archive.pack_crcs = try_vec(num_pack_streams, 0)?;
+            archive.pack_crcs_defined = read_all_or_bits(header, num_pack_streams, limits)?;
+            archive.pack_crcs = limits.vec(num_pack_streams, 0)?;
             for i in 0..num_pack_streams {
                 if archive.pack_crcs_defined.contains(i) {
                     archive.pack_crcs[i] = header.read_u32()? as u64;
@@ -1203,29 +1218,26 @@ impl Archive {
     fn read_unpack_info<R: Read>(
         header: &mut R,
         archive: &mut Archive,
-        limit: usize,
+        limits: &mut HeaderLimits,
     ) -> Result<(), Error> {
         let nid = header.read_u8()?;
         if nid != K_FOLDER {
             return Err(Error::other("Expected kFolder"));
         }
-        let num_blocks = bounded_count(
+        let num_blocks = limits.count(
             read_variable_u64(header)?,
-            limit,
             "num blocks exceeds the available input",
         )?;
+        limits.check_streams(num_blocks, 1)?;
 
-        archive
-            .blocks
-            .try_reserve_exact(num_blocks)
-            .map_err(|_| Error::other("cannot allocate the blocks"))?;
+        archive.blocks = limits.with_capacity(num_blocks)?;
         let external = header.read_u8()?;
         if external != 0 {
             return Err(Error::ExternalUnsupported);
         }
 
         for _ in 0..num_blocks {
-            archive.blocks.push(Self::read_block(header, limit)?);
+            archive.blocks.push(Self::read_block(header, limits)?);
         }
 
         let nid = header.read_u8()?;
@@ -1235,17 +1247,28 @@ impl Archive {
 
         for block in archive.blocks.iter_mut() {
             // `total_output_streams` is bounded in `read_block`, but clamp the eager
-            // reservation to `limit` as well so it can never over-allocate.
+            // reservation to the header length as well so it can never over-allocate.
             let tos = block.total_output_streams;
-            block.unpack_sizes = try_with_capacity(tos.min(limit))?;
+            block.unpack_sizes = limits.with_capacity(tos.min(limits.len))?;
             for _ in 0..tos {
                 block.unpack_sizes.push(read_variable_u64(header)?);
+            }
+            // Filters and encryption add little to the data they pass on. An inner coder that
+            // declares far more than the block output decodes data no entry accounts for.
+            let max_inner_size = block
+                .get_unpack_size()
+                .saturating_mul(2)
+                .saturating_add(MAX_INNER_CODER_SURPLUS);
+            if block.unpack_sizes.iter().any(|&size| size > max_inner_size) {
+                return Err(Error::other(
+                    "an inner coder declares more than its block output",
+                ));
             }
         }
 
         let mut nid = header.read_u8()?;
         if nid == K_CRC {
-            let crcs_defined = read_all_or_bits(header, num_blocks)?;
+            let crcs_defined = read_all_or_bits(header, num_blocks, limits)?;
             for (i, block) in archive.blocks.iter_mut().enumerate().take(num_blocks) {
                 if crcs_defined.contains(i) {
                     block.has_crc = true;
@@ -1266,7 +1289,7 @@ impl Archive {
     fn read_sub_streams_info<R: Read>(
         header: &mut R,
         archive: &mut Archive,
-        limit: usize,
+        limits: &mut HeaderLimits,
     ) -> Result<(), Error> {
         for block in archive.blocks.iter_mut() {
             block.num_unpack_sub_streams = 1;
@@ -1277,26 +1300,26 @@ impl Archive {
         if nid == K_NUM_UNPACK_STREAM {
             total_unpack_streams = 0;
             for block in archive.blocks.iter_mut() {
-                let num_streams = bounded_count(
+                let num_streams = limits.count(
                     read_variable_u64(header)?,
-                    limit,
                     "numStreams exceeds the available input",
                 )?;
                 block.num_unpack_sub_streams = num_streams;
                 // Each sub-stream still consumes header bytes downstream, so the running
-                // total stays bounded by `limit`; reject anything larger up front.
+                // total stays bounded by the header length. Reject anything larger up front.
                 total_unpack_streams += num_streams;
-                if total_unpack_streams > limit {
+                if total_unpack_streams > limits.len {
                     return Err(Error::other("total unpack streams exceeds available input"));
                 }
+                limits.check_streams(total_unpack_streams, 1)?;
             }
             nid = header.read_u8()?;
         }
 
         let mut sub_streams_info = SubStreamsInfo {
-            unpack_sizes: try_vec(total_unpack_streams, 0)?,
-            has_crc: try_bit_set(total_unpack_streams)?,
-            crcs: try_vec(total_unpack_streams, 0)?,
+            unpack_sizes: limits.vec(total_unpack_streams, 0)?,
+            has_crc: limits.bit_set(total_unpack_streams)?,
+            crcs: limits.vec(total_unpack_streams, 0)?,
         };
 
         let mut next_unpack_stream = 0;
@@ -1336,8 +1359,8 @@ impl Archive {
         }
 
         if nid == K_CRC {
-            let has_missing_crc = read_all_or_bits(header, num_digests)?;
-            let mut missing_crcs = try_vec(num_digests, 0)?;
+            let has_missing_crc = read_all_or_bits(header, num_digests, limits)?;
+            let mut missing_crcs = limits.vec(num_digests, 0)?;
             for (i, missing_crc) in missing_crcs.iter_mut().enumerate() {
                 if has_missing_crc.contains(i) {
                     *missing_crc = header.read_u32()? as u64;
@@ -1375,18 +1398,17 @@ impl Archive {
         Ok(())
     }
 
-    fn read_block<R: Read>(header: &mut R, limit: usize) -> Result<Block, Error> {
+    fn read_block<R: Read>(header: &mut R, limits: &mut HeaderLimits) -> Result<Block, Error> {
         let mut block = Block::default();
 
-        let num_coders = bounded_count(
+        let num_coders = limits.count(
             read_variable_u64(header)?,
-            limit,
             "num coders exceeds the available input",
         )?;
         if num_coders > MAX_BLOCK_CODERS {
             return Err(Error::other("Block has too many coders"));
         }
-        let mut coders = try_with_capacity(num_coders)?;
+        let mut coders = limits.with_capacity(num_coders)?;
         let mut total_in_streams: u64 = 0;
         let mut total_out_streams: u64 = 0;
         for _i in 0..num_coders {
@@ -1413,7 +1435,7 @@ impl Archive {
                 }
             }
             // Each stream is referenced by a bind-pair/packed-stream entry that consumes
-            // header bytes, so the totals cannot legitimately exceed `limit`. The counts are
+            // header bytes, so the totals cannot exceed the header length. The counts are
             // unbounded attacker-controlled varints, so the sums are checked: an overflowing
             // addition must be rejected rather than wrap past the bound below.
             total_in_streams = total_in_streams
@@ -1422,19 +1444,18 @@ impl Archive {
             total_out_streams = total_out_streams
                 .checked_add(coder.num_out_streams)
                 .ok_or_else(|| Error::other("coder stream counts exceed available input"))?;
-            if total_in_streams > limit as u64 || total_out_streams > limit as u64 {
+            if total_in_streams > limits.len as u64 || total_out_streams > limits.len as u64 {
                 return Err(Error::other("coder stream counts exceed available input"));
             }
             if total_in_streams > MAX_BLOCK_IN_STREAMS {
                 return Err(Error::other("Block has too many input streams"));
             }
             if has_attributes {
-                let properties_size = bounded_count(
+                let properties_size = limits.count(
                     read_variable_u64(header)?,
-                    limit,
                     "properties size exceeds the available input",
                 )?;
-                let mut props = try_vec(properties_size, 0u8)?;
+                let mut props = limits.vec(properties_size, 0u8)?;
                 header.read_exact(&mut props)?;
                 coder.properties = props;
             }
@@ -1458,9 +1479,9 @@ impl Archive {
         let num_bind_pairs = total_out_streams - 1;
         // The decoder builds the coders behind a stream once for every use of it. 7-Zip
         // rejects a block that uses a stream twice as well.
-        let mut in_stream_used = try_vec(total_in_streams, false)?;
-        let mut out_stream_used = try_vec(total_out_streams, false)?;
-        let mut bind_pairs = try_with_capacity(num_bind_pairs)?;
+        let mut in_stream_used = limits.vec(total_in_streams, false)?;
+        let mut out_stream_used = limits.vec(total_out_streams, false)?;
+        let mut bind_pairs = limits.with_capacity(num_bind_pairs)?;
         for _ in 0..num_bind_pairs {
             let bp = BindPair {
                 in_index: read_variable_u64(header)?,
@@ -1492,7 +1513,7 @@ impl Archive {
         if num_packed_streams == 0 {
             return Err(Error::other("Block has no packed streams"));
         }
-        let mut packed_streams = try_vec(num_packed_streams, 0)?;
+        let mut packed_streams = limits.vec(num_packed_streams, 0)?;
         if num_packed_streams == 1 {
             let mut index = u64::MAX;
             for i in 0..total_in_streams {
@@ -1523,22 +1544,199 @@ impl Archive {
     }
 }
 
-/// Validates an attacker-controlled count/size decoded from the header against an upper
-/// bound derived from the input (the number of bytes in the header buffer).
-///
-/// Every counted element (a file, pack stream, coder, sub-stream, name byte, ...) consumes
-/// at least one header byte downstream, so a legitimate count can never exceed the buffer
-/// length. Rejecting anything larger stops a tiny archive from declaring a huge count and
-/// forcing an out-of-memory allocation, without rejecting any valid archive.
-///
-/// The `error` message is static. Memory can be exhausted when the count is rejected, and an
-/// error must not allocate.
-#[inline]
-fn bounded_count(value: u64, limit: usize, error: &'static str) -> Result<usize, Error> {
-    if value > limit as u64 {
-        return Err(Error::other(error));
+/// Reads a decoded header of `size` bytes into `buf`. The buffer grows with the data read and
+/// holds at most `size` bytes. The declared size is untrusted, so the buffer never reserves it
+/// up front.
+fn read_decoded_header(reader: &mut impl Read, size: usize, buf: &mut Vec<u8>) -> io::Result<()> {
+    while buf.len() < size {
+        let additional = buf.len().max(64 << 10).min(size - buf.len());
+        buf.try_reserve_exact(additional)
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        let read = (&mut *reader).take(additional as u64).read_to_end(buf)?;
+        if read < additional {
+            break;
+        }
     }
-    Ok(value as usize)
+    Ok(())
+}
+
+/// Bounds the output of an inner coder of a block to its declared unpack size. The next coder
+/// reads the output of an inner coder. The last coder of a block keeps its output, so the
+/// block can detect a surplus.
+fn bound_inner_coder<'r>(
+    decoder: impl Read + 'r,
+    unpack_size: u64,
+    inner: bool,
+) -> Box<dyn Read + 'r> {
+    if inner {
+        Box::new(InnerCoderReader {
+            inner: decoder,
+            remaining: unpack_size,
+        })
+    } else {
+        Box::new(decoder)
+    }
+}
+
+/// Reads the output of an inner coder. The output ends at the declared unpack size, and more
+/// output is an error.
+struct InnerCoderReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for InnerCoderReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "an inner coder has more output than it declares",
+                )),
+            };
+        }
+        let bound = buf
+            .len()
+            .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+        let size = self.inner.read(&mut buf[..bound])?;
+        self.remaining -= size as u64;
+        Ok(size)
+    }
+}
+
+/// The bounds for parsing a header buffer.
+///
+/// A count from the header (of entries, pack streams, coders, sub-streams, name bytes, ...)
+/// never exceeds the length of the header buffer. Rejecting anything larger stops a small
+/// archive from declaring a huge count.
+///
+/// One header byte can still describe a parsed structure of many bytes. Eight entries without
+/// a stream take one byte, and each allocates an [`ArchiveEntry`]. The header buffer and the
+/// structures parsed from it are therefore charged against the memory limit together.
+struct HeaderLimits {
+    /// The length of the header buffer.
+    len: usize,
+    /// The most entries the files info may declare.
+    max_entries: usize,
+    memory_limit_kb: usize,
+    /// The bytes the header buffers and the parsed header may hold.
+    max_bytes: usize,
+    /// The bytes the header buffers and the parsed header hold.
+    used_bytes: usize,
+}
+
+impl HeaderLimits {
+    fn new(memory_limit_kb: usize, max_entries: usize) -> Self {
+        Self {
+            len: 0,
+            max_entries,
+            memory_limit_kb,
+            max_bytes: memory_limit_kb.saturating_mul(1024),
+            used_bytes: 0,
+        }
+    }
+
+    /// Validates a count or size from the header against the length of the header buffer.
+    ///
+    /// The `error` message is static. Memory can be exhausted when the count is rejected, and
+    /// an error must not allocate.
+    fn count(&self, value: u64, error: &'static str) -> Result<usize, Error> {
+        if value > self.len as u64 {
+            return Err(Error::other(error));
+        }
+        Ok(value as usize)
+    }
+
+    /// Validates a count of blocks, pack streams or sub-streams against the entry limit. A
+    /// valid archive has at most `per_entry` of them for each entry. The streams of an encoded
+    /// header belong to no entry, and one entry is always allowed.
+    fn check_streams(&self, count: usize, per_entry: usize) -> Result<(), Error> {
+        if count > self.max_entries.max(1).saturating_mul(per_entry) {
+            return Err(Error::EntryLimitExceeded {
+                max: self.max_entries,
+                actual: count,
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns the largest header size the entry limit allows.
+    fn max_header_size(&self) -> usize {
+        self.max_entries
+            .max(1)
+            .saturating_mul(MAX_HEADER_BYTES_PER_ENTRY)
+            .saturating_add(MAX_HEADER_BYTES_BASE)
+    }
+
+    /// Returns the memory limit in KiB for the decoders of an encoded header. Under an entry
+    /// limit a dictionary needs no more than the largest header.
+    fn header_decoder_limit_kb(&self) -> usize {
+        if self.max_entries == usize::MAX {
+            return self.memory_limit_kb;
+        }
+        let max_kb = self.max_header_size().max(MIN_HEADER_DECODER_BYTES) / 1024;
+        self.memory_limit_kb.min(max_kb)
+    }
+
+    /// Validates the size of a header against the entry limit.
+    fn check_header_size(&self, size: usize) -> Result<(), Error> {
+        if size > self.max_header_size() {
+            return Err(Error::other("header is larger than the entry limit allows"));
+        }
+        Ok(())
+    }
+
+    /// Charges `bytes` against the memory limit.
+    fn charge(&mut self, bytes: usize) -> Result<(), Error> {
+        match self.used_bytes.checked_add(bytes) {
+            Some(used) if used <= self.max_bytes => {
+                self.used_bytes = used;
+                Ok(())
+            }
+            used => Err(Error::MaxMemLimited {
+                max_kb: self.memory_limit_kb,
+                actaul_kb: used.unwrap_or(usize::MAX).div_ceil(1024),
+            }),
+        }
+    }
+
+    /// Charges `count` values of `T` against the memory limit.
+    fn charge_items<T>(&mut self, count: usize) -> Result<(), Error> {
+        self.charge(count.saturating_mul(size_of::<T>()))
+    }
+
+    /// Returns `bytes` that were charged and are freed.
+    fn release(&mut self, bytes: usize) {
+        self.used_bytes = self.used_bytes.saturating_sub(bytes);
+    }
+
+    /// Sets the charged bytes to `bytes`, after everything else charged was freed.
+    fn reset(&mut self, bytes: usize) {
+        self.used_bytes = bytes;
+    }
+
+    /// Allocates an empty vector with room for `capacity` entries and charges it.
+    fn with_capacity<T>(&mut self, capacity: usize) -> Result<Vec<T>, Error> {
+        self.charge_items::<T>(capacity)?;
+        try_with_capacity(capacity)
+    }
+
+    /// Allocates `len` copies of `value` and charges them.
+    fn vec<T: Clone>(&mut self, len: usize, value: T) -> Result<Vec<T>, Error> {
+        self.charge_items::<T>(len)?;
+        try_vec(len, value)
+    }
+
+    /// Allocates a bit set of `bit_count` bits and charges it.
+    fn bit_set(&mut self, bit_count: usize) -> Result<BitSet, Error> {
+        self.charge_items::<usize>(bit_count.div_ceil(usize::BITS as usize))?;
+        try_bit_set(bit_count)
+    }
 }
 
 /// Allocates an empty vector with room for `capacity` entries for a count from the archive
@@ -1582,21 +1780,29 @@ fn try_bit_set(bit_count: usize) -> Result<BitSet, Error> {
     BitSet::try_with_capacity(bit_count).map_err(|_| Error::other("cannot allocate a bit set"))
 }
 
-fn read_all_or_bits<R: Read>(header: &mut R, size: usize) -> Result<BitSet, Error> {
+fn read_all_or_bits<R: Read>(
+    header: &mut R,
+    size: usize,
+    limits: &mut HeaderLimits,
+) -> Result<BitSet, Error> {
     let all = header.read_u8()?;
     if all != 0 {
-        let mut bits = try_bit_set(size)?;
+        let mut bits = limits.bit_set(size)?;
         for i in 0..size {
             bits.insert(i);
         }
         Ok(bits)
     } else {
-        read_bits(header, size)
+        read_bits(header, size, limits)
     }
 }
 
-fn read_bits<R: Read>(header: &mut R, size: usize) -> Result<BitSet, Error> {
-    let mut bits = try_bit_set(size)?;
+fn read_bits<R: Read>(
+    header: &mut R,
+    size: usize,
+    limits: &mut HeaderLimits,
+) -> Result<BitSet, Error> {
+    let mut bits = limits.bit_set(size)?;
     let mut mask = 0u32;
     let mut cache = 0u32;
     for i in 0..size {
@@ -1612,21 +1818,32 @@ fn read_bits<R: Read>(header: &mut R, size: usize) -> Result<BitSet, Error> {
     Ok(bits)
 }
 
+/// Reads the names of the entries. The names and the buffer for the name being read are
+/// charged against the memory limit. The buffer is released when the reader is dropped.
 struct NamesReader<'a, R: Read> {
     max_bytes: usize,
     read_bytes: usize,
     cache: Vec<u16>,
     reader: &'a mut R,
+    limits: &'a mut HeaderLimits,
 }
 
 impl<'a, R: Read> NamesReader<'a, R> {
-    fn new(reader: &'a mut R, max_bytes: usize) -> Self {
+    fn new(reader: &'a mut R, max_bytes: usize, limits: &'a mut HeaderLimits) -> Self {
         Self {
             max_bytes,
             reader,
             read_bytes: 0,
             cache: Vec::new(),
+            limits,
         }
+    }
+}
+
+impl<R: Read> Drop for NamesReader<'_, R> {
+    fn drop(&mut self) {
+        self.limits
+            .release(self.cache.capacity().saturating_mul(size_of::<u16>()));
     }
 }
 
@@ -1650,37 +1867,39 @@ impl<R: Read> Iterator for NamesReader<'_, R> {
                 break;
             }
             // A name can be as long as the header. Grow the buffer with fallible allocation.
-            if self.cache.len() == self.cache.capacity()
-                && self.cache.try_reserve(self.cache.len().max(16)).is_err()
-            {
-                return Some(Err(Error::other("cannot allocate an entry name")));
+            if self.cache.len() == self.cache.capacity() {
+                let additional = self.cache.len().max(16);
+                if let Err(error) = self.limits.charge_items::<u16>(additional) {
+                    return Some(Err(error));
+                }
+                if self.cache.try_reserve_exact(additional).is_err() {
+                    self.limits
+                        .release(additional.saturating_mul(size_of::<u16>()));
+                    return Some(Err(Error::other("cannot allocate an entry name")));
+                }
             }
             self.cache.push(u);
         }
 
-        Some(utf16_to_string(&self.cache))
+        Some(utf16_to_string(&self.cache, self.limits))
     }
 }
 
-/// Decodes a UTF-16 name. The name is allocated with fallible allocation at its exact length.
-fn utf16_to_string(units: &[u16]) -> Result<String, Error> {
+/// Decodes a UTF-16 name. The name is charged and allocated with fallible allocation at its
+/// exact length.
+fn utf16_to_string(units: &[u16], limits: &mut HeaderLimits) -> Result<String, Error> {
     let mut len = 0;
     for c in char::decode_utf16(units.iter().copied()) {
         len += c
             .map_err(|_| Error::other("entry name is invalid UTF-16"))?
             .len_utf8();
     }
+    limits.charge(len)?;
     let mut name = String::new();
     name.try_reserve_exact(len)
         .map_err(|_| Error::other("cannot allocate an entry name"))?;
     name.extend(char::decode_utf16(units.iter().copied()).flatten());
     Ok(name)
-}
-
-#[derive(Copy, Clone)]
-struct IndexEntry {
-    block_index: Option<usize>,
-    file_index: usize,
 }
 
 /// Reads a 7z archive file.
@@ -1690,7 +1909,9 @@ pub struct ArchiveReader<R: Read + Seek> {
     password: Password,
     thread_count: u32,
     memory_limit_kb: usize,
-    index: OnceLock<HashMap<String, IndexEntry>>,
+    /// The indices of the entries, sorted by name. Entries with the same name keep their
+    /// order.
+    index: OnceLock<Vec<usize>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1713,15 +1934,27 @@ impl<R: Read + Seek> ArchiveReader<R> {
 
     /// Creates a reader with a memory limit in KiB.
     ///
-    /// The limit applies separately to header buffers and decoder
-    /// dictionaries/models. It does not bound total process memory or the
+    /// The limit applies separately to the header with its parsed metadata
+    /// and to each decoder dictionary/model. It does not bound total process memory or the
     /// amount of extracted output.
     pub fn new_with_memory_limit(
-        mut source: R,
+        source: R,
         password: Password,
         memory_limit_kb: usize,
     ) -> Result<Self, Error> {
-        let archive = Archive::read_with_memory_limit(&mut source, &password, memory_limit_kb)?;
+        Self::new_with_limits(source, password, memory_limit_kb, usize::MAX)
+    }
+
+    /// Creates a reader with a memory limit in KiB and a limit on the number of entries. The
+    /// entry limit is checked before the entries are allocated.
+    pub(crate) fn new_with_limits(
+        mut source: R,
+        password: Password,
+        memory_limit_kb: usize,
+        max_entries: usize,
+    ) -> Result<Self, Error> {
+        let archive =
+            Archive::read_with_limits(&mut source, &password, memory_limit_kb, max_entries)?;
 
         let mut reader = Self {
             source,
@@ -1752,10 +1985,10 @@ impl<R: Read + Seek> ArchiveReader<R> {
     pub fn from_archive(archive: Archive, source: R, password: Password) -> Self {
         let mut reader = Self {
             source,
+            memory_limit_kb: archive.memory_limit_kb,
             archive,
             password,
             thread_count: 1,
-            memory_limit_kb: MAX_MEM_LIMIT_KB,
             index: OnceLock::new(),
         };
 
@@ -1767,41 +2000,50 @@ impl<R: Read + Seek> ArchiveReader<R> {
     }
 
     /// Sets the thread count to use when multi-threading is supported by the de-compression
-    /// (currently only LZMA2 if encoded with MT support).
+    /// (currently only LZMA2 if encoded with MT support). LZMA2 decodes with one thread under
+    /// a memory limit.
     ///
     /// Defaults to `std::thread::available_parallelism()` if not set manually.
     pub fn set_thread_count(&mut self, thread_count: u32) {
         self.thread_count = thread_count.clamp(1, 256);
     }
 
-    /// Returns the index from entry names to entries. The first call builds it. A failed
-    /// allocation returns an error.
-    fn index(&self) -> Result<&HashMap<String, IndexEntry>, Error> {
-        if let Some(index) = self.index.get() {
-            return Ok(index);
-        }
-
+    /// Returns the index of the last entry named `name`. The first call sorts the entry
+    /// indices by name. A failed allocation returns an error.
+    fn find_file(&self, name: &str) -> Result<usize, Error> {
         let files = &self.archive.files;
-        let mut index = HashMap::new();
-        index
-            .try_reserve(files.len())
-            .map_err(|_| Error::other("cannot allocate the name index"))?;
-        for (file_index, file) in files.iter().enumerate() {
-            let block_index = self.archive.stream_map.file_block_index[file_index];
-            let mut name = String::new();
-            name.try_reserve_exact(file.name.len())
-                .map_err(|_| Error::other("cannot allocate an entry name"))?;
-            name.push_str(&file.name);
-            index.insert(
-                name,
-                IndexEntry {
-                    block_index,
-                    file_index,
-                },
-            );
+        let index = match self.index.get() {
+            Some(index) => index,
+            None => {
+                // The entries with their names and block indices and the name index fit the
+                // memory limit together.
+                let entry_bytes =
+                    size_of::<ArchiveEntry>() + size_of::<Option<usize>>() + size_of::<usize>();
+                let bytes = files.iter().map(|file| file.name.capacity()).fold(
+                    files.len().saturating_mul(entry_bytes),
+                    usize::saturating_add,
+                );
+                if bytes > self.memory_limit_kb.saturating_mul(1024) {
+                    return Err(Error::MaxMemLimited {
+                        max_kb: self.memory_limit_kb,
+                        actaul_kb: bytes.div_ceil(1024),
+                    });
+                }
+                let mut index = Vec::new();
+                index
+                    .try_reserve_exact(files.len())
+                    .map_err(|_| Error::other("cannot allocate the name index"))?;
+                index.extend(0..files.len());
+                // The unstable sort allocates nothing. The index breaks ties in names.
+                index.sort_unstable_by(|&a, &b| files[a].name.cmp(&files[b].name).then(a.cmp(&b)));
+                self.index.get_or_init(|| index)
+            }
+        };
+        let end = index.partition_point(|&i| files[i].name.as_str() <= name);
+        match end.checked_sub(1).map(|last| index[last]) {
+            Some(file_index) if files[file_index].name == name => Ok(file_index),
+            _ => Err(Error::FileNotFound),
         }
-
-        Ok(self.index.get_or_init(|| index))
     }
 
     /// Returns a reference to the underlying [`Archive`] structure.
@@ -1862,21 +2104,24 @@ impl<R: Read + Seek> ArchiveReader<R> {
 
         let mut decoder: Box<dyn Read> = Box::new(BoundedReader::new(source, pack_size));
         let block = &archive.blocks[block_index];
-        for (index, coder) in block.ordered_coder_iter() {
+        let num_coders = block.coders.len();
+        let memory = DecoderMemory::new(memory_limit_kb);
+        for (position, (index, coder)) in block.ordered_coder_iter().enumerate() {
             if coder.num_in_streams != 1 || coder.num_out_streams != 1 {
                 return Err(Error::unsupported(
                     "Multi input/output stream coders are not supported",
                 ));
             }
+            let coder_unpack_size = block.get_unpack_size_at_index(index);
             let next = add_decoder(
                 decoder,
-                block.get_unpack_size_at_index(index),
+                coder_unpack_size,
                 coder,
                 password,
-                memory_limit_kb,
+                &memory,
                 thread_count,
             )?;
-            decoder = Box::new(next);
+            decoder = bound_inner_coder(next, coder_unpack_size, position + 1 < num_coders);
         }
         if has_crc {
             decoder = Box::new(Crc32VerifyingPassthroughReader::new(
@@ -1972,7 +2217,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
             coder_to_stream_map: &coder_to_stream_map,
             password,
             thread_count,
-            memory_limit_kb,
+            memory: DecoderMemory::new(memory_limit_kb),
         };
         let mut decoder = Self::get_in_stream2(&graph, main_coder_index, 0)?;
         if block.has_crc {
@@ -2046,10 +2291,10 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 uncompressed_len,
                 coder,
                 graph.password,
-                graph.memory_limit_kb,
+                &graph.memory,
                 graph.thread_count,
             )?;
-            return Ok(Box::new(decoder));
+            return Ok(bound_inner_coder(decoder, uncompressed_len, depth > 0));
         }
 
         // BCJ2 is the only multi-input coder we support. It takes four input streams
@@ -2063,6 +2308,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     "BCJ2 coder must declare exactly four input streams",
                 ));
             }
+            charge_bcj2(&graph.memory)?;
             let mut inputs: Vec<Box<dyn Read>> = Vec::with_capacity(num_in_streams);
             for i in start_index..start_index + num_in_streams {
                 inputs.push(Self::get_in_stream(graph, i, depth + 1)?);
@@ -2070,7 +2316,8 @@ impl<R: Read + Seek> ArchiveReader<R> {
             // The BCJ2 reader requires a finite output length. Also verify
             // complete input consumption: the declaration alone must not
             // establish that the block ended correctly.
-            return Ok(Box::new(Bcj2VerifyingReader::new(inputs, uncompressed_len)));
+            let decoder = Bcj2VerifyingReader::new(inputs, uncompressed_len);
+            return Ok(bound_inner_coder(decoder, uncompressed_len, depth > 0));
         }
 
         Err(Error::unsupported("Unsupported multi-input coder"))
@@ -2181,15 +2428,14 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// This function is very inefficient when used with solid archives, since
     /// it needs to decode all data before the actual file.
     pub fn read_file(&mut self, name: &str) -> Result<Vec<u8>, Error> {
-        let index_entry = *self.index()?.get(name).ok_or(Error::FileNotFound)?;
-        let file = &self.archive.files[index_entry.file_index];
+        let file_index = self.find_file(name)?;
+        let file = &self.archive.files[file_index];
 
         if !file.has_stream {
             return Ok(Vec::new());
         }
 
-        let block_index = index_entry
-            .block_index
+        let block_index = self.archive.stream_map.file_block_index[file_index]
             .ok_or_else(|| Error::other("File has no associated block"))?;
 
         match self.archive.is_solid {
@@ -2206,17 +2452,18 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     &mut self.source,
                 )
                 .for_each_entries(&mut |archive_entry, reader| {
+                    if !std::ptr::eq(archive_entry, target_file_ptr) {
+                        // The entries before the target are read through to verify their
+                        // CRC. Their data is discarded.
+                        io::copy(reader, &mut io::sink())?;
+                        return Ok(true);
+                    }
                     let mut data = Vec::with_capacity(
                         archive_entry.size.min(MAX_PREALLOC_BYTES as u64) as usize,
                     );
                     reader.read_to_end(&mut data)?;
-
-                    if std::ptr::eq(archive_entry, target_file_ptr) {
-                        result = Some(data);
-                        Ok(false)
-                    } else {
-                        Ok(true)
-                    }
+                    result = Some(data);
+                    Ok(false)
                 })?;
 
                 result.ok_or(Error::FileNotFound)
@@ -2271,15 +2518,14 @@ impl<R: Read + Seek> ArchiveReader<R> {
         file_name: &str,
         methods: &mut Vec<EncoderMethod>,
     ) -> Result<(), Error> {
-        let index_entry = self.index()?.get(file_name).ok_or(Error::FileNotFound)?;
-        let file = &self.archive.files[index_entry.file_index];
+        let file_index = self.find_file(file_name)?;
+        let file = &self.archive.files[file_index];
 
         if !file.has_stream {
             return Ok(());
         }
 
-        let block_index = index_entry
-            .block_index
+        let block_index = self.archive.stream_map.file_block_index[file_index]
             .ok_or_else(|| Error::other("File has no associated block"))?;
 
         let block = self
@@ -2337,7 +2583,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
     ) -> Self {
         Self {
             thread_count,
-            memory_limit_kb: MAX_MEM_LIMIT_KB,
+            memory_limit_kb: archive.memory_limit_kb,
             block_index,
             archive,
             password,
@@ -2368,7 +2614,8 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
     }
 
     /// Sets the thread count to use when multi-threading is supported by the de-compression
-    /// (currently only LZMA2 if encoded with MT support).
+    /// (currently only LZMA2 if encoded with MT support). LZMA2 decodes with one thread under
+    /// a memory limit.
     pub fn set_thread_count(&mut self, thread_count: u32) {
         self.thread_count = thread_count.clamp(1, 256);
     }
@@ -2882,6 +3129,35 @@ mod tests {
         let mut buf = [0u8; 16];
         assert_eq!(reader.read(&mut buf).unwrap(), 16);
         assert_eq!(buf, [0x5A; 16]);
+    }
+
+    /// An archive with an empty header.
+    fn empty_archive() -> Cursor<Vec<u8>> {
+        let header = [K_HEADER, K_END];
+        let mut start = Vec::new();
+        start.extend_from_slice(&0u64.to_le_bytes());
+        start.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        start.extend_from_slice(&crc32fast::hash(&header).to_le_bytes());
+        let mut bytes = SEVEN_Z_SIGNATURE.to_vec();
+        bytes.extend_from_slice(&[0, 4]);
+        bytes.extend_from_slice(&crc32fast::hash(&start).to_le_bytes());
+        bytes.extend_from_slice(&start);
+        bytes.extend_from_slice(&header);
+        Cursor::new(bytes)
+    }
+
+    #[test]
+    fn readers_from_an_archive_keep_its_memory_limit() {
+        let mut source = empty_archive();
+        let archive =
+            Archive::read_with_memory_limit(&mut source, &Password::empty(), 1024).unwrap();
+        let password = Password::empty();
+
+        let block_decoder = BlockDecoder::new(1, 0, &archive, &password, &mut source);
+        assert_eq!(block_decoder.memory_limit_kb, 1024);
+
+        let reader = ArchiveReader::from_archive(archive, source, Password::empty());
+        assert_eq!(reader.memory_limit_kb, 1024);
     }
 }
 

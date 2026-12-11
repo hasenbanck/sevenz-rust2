@@ -54,32 +54,32 @@ impl<R: Read> Lz4Decoder<R> {
 
 impl<R: Read> Read for Lz4Decoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(inner) = &mut self.inner {
-            match inner.read(buf) {
-                Ok(0) => {
-                    let inner_reader = inner.get_mut();
-
-                    if inner_reader.read_next_frame_header()? {
-                        let reader = std::mem::replace(inner_reader, InnerReader::empty());
-                        let mut deencoder = FrameDecoder::new(reader);
-                        let result = deencoder.read(buf);
-                        self.inner = Some(deencoder);
-                        result
-                    } else {
-                        self.inner = None;
-                        Ok(0)
-                    }
+        let Some(inner) = &mut self.inner else {
+            return Ok(0);
+        };
+        match inner.read(buf) {
+            Ok(0) => {
+                if inner.get_mut().read_next_frame_header()? {
+                    // The decoder of the finished frame is dropped before the next one
+                    // allocates its buffers.
+                    let Some(finished) = self.inner.take() else {
+                        return Ok(0);
+                    };
+                    let mut decoder = FrameDecoder::new(finished.into_inner());
+                    let result = decoder.read(buf);
+                    self.inner = Some(decoder);
+                    result
+                } else {
+                    self.inner = None;
+                    Ok(0)
                 }
-                result => result,
             }
-        } else {
-            Ok(0)
+            result => result,
         }
     }
 }
 
 enum InnerReader<R: Read> {
-    Empty,
     Standard {
         reader: R,
         header_buffer: Cursor<Vec<u8>>,
@@ -93,10 +93,6 @@ enum InnerReader<R: Read> {
 }
 
 impl<R: Read> InnerReader<R> {
-    fn empty() -> Self {
-        InnerReader::Empty
-    }
-
     fn new_standard(reader: R, header: Vec<u8>) -> Self {
         InnerReader::Standard {
             reader,
@@ -115,7 +111,6 @@ impl<R: Read> InnerReader<R> {
 
     fn read_next_frame_header(&mut self) -> std::io::Result<bool> {
         match self {
-            InnerReader::Empty => Ok(false),
             InnerReader::Standard { .. } => Ok(false),
             InnerReader::Skippable {
                 reader,
@@ -155,7 +150,6 @@ impl<R: Read> InnerReader<R> {
 impl<R: Read> Read for InnerReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            InnerReader::Empty => Ok(0),
             InnerReader::Standard {
                 reader,
                 header_buffer,

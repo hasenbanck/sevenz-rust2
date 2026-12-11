@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `EncoderCancelled` is re-exported from `lzma-rust2`.
 - `safe_join()` joins an untrusted entry name onto a destination directory with the checks of the
   extraction helpers for code that extracts entries itself.
+- The WASM `decompress_with_limits()` applies the limits of `ExtractLimits`.
 
 ### Fixed
 
@@ -32,6 +33,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The extraction helpers reject an entry whose path passes a symbolic link or junction that
   already exists in the destination.
 - The WASM `decompress()` applies the Windows rules for entry names on every host.
+- `ExtractLimits::max_entries()` rejects an archive when its header declares the entry count,
+  before the entries are allocated. It also bounds the blocks, pack streams and sub-streams the
+  header declares, the size of the header and the memory of its decoders.
+- The memory limit of `Archive::read_with_memory_limit()`, `ArchiveReader::new_with_memory_limit()`
+  and `ExtractLimits::max_memory_kb()` covers the header buffers and the metadata parsed from
+  them together. A small header that declares millions of entries, blocks or sub-streams
+  returns `Error::MaxMemLimited`.
+- The reader rejects a block whose inner coder declares more than twice the block output plus
+  64 KiB, and an inner coder whose output exceeds its declared size.
+- LZMA2 decodes with one thread under a memory limit.
+- The dictionaries and models of the decoders of a block use at most four times the memory limit
+  together. The Brotli and ZSTD decoders return `Error::MaxMemLimited` for a stream whose window
+  exceeds the limit. Under a memory limit the ZSTD decoder rejects a frame of zstd v0.7 or older
+  with `Error::Unsupported`.
+- `ArchiveReader::from_archive()` and `BlockDecoder::new()` apply the memory limit the archive was
+  read with.
+- The reader opens an archive without a header, which 7-Zip writes when it has no entries.
+- `ArchiveReader::read_file()` discards the entries before the requested entry in a solid block
+  and keeps no copy of the entry names. Its name index counts against the memory limit.
+- An LZMA or LZMA2 dictionary larger than the data of its coder counts against the memory limit
+  with the size of the data.
 
 ## 0.27.0 - 2026-11-26
 

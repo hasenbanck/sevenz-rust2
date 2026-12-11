@@ -55,7 +55,7 @@ pub enum Error {
     EntryLimitExceeded {
         /// Maximum allowed number of entries.
         max: usize,
-        /// Number of entries the archive declares.
+        /// Number of entries, blocks or streams the archive declares.
         actual: usize,
     },
     /// The archive declares a larger total size than the extraction limit allows.
@@ -69,7 +69,7 @@ pub enum Error {
 
 impl From<std::io::Error> for Error {
     fn from(value: std::io::Error) -> Self {
-        Self::io_msg(value, "")
+        Self::limit_error(&value).unwrap_or_else(|| Self::io_msg(value, ""))
     }
 }
 
@@ -89,7 +89,22 @@ impl Error {
         Self::Io(e, msg.into())
     }
 
+    /// Returns the memory limit error or unsupported input error a decoder reports through
+    /// `e`.
+    fn limit_error(e: &std::io::Error) -> Option<Self> {
+        match e.get_ref()?.downcast_ref::<Self>()? {
+            &Self::MaxMemLimited { max_kb, actaul_kb } => {
+                Some(Self::MaxMemLimited { max_kb, actaul_kb })
+            }
+            Self::Unsupported(message) => Some(Self::Unsupported(message.clone())),
+            _ => None,
+        }
+    }
+
     pub(crate) fn bad_password(e: std::io::Error, encryped: bool) -> Self {
+        if let Some(error) = Self::limit_error(&e) {
+            return error;
+        }
         if encryped {
             Self::MaybeBadPassword(e)
         } else {

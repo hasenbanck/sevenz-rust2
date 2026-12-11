@@ -76,6 +76,8 @@ pub use time::NtTime;
 pub use util::compress::*;
 #[cfg(all(feature = "util", not(target_arch = "wasm32")))]
 pub use util::decompress::*;
+#[cfg(feature = "util")]
+pub use util::limits::ExtractLimits;
 #[cfg(all(feature = "util", target_arch = "wasm32"))]
 pub use util::wasm::*;
 #[cfg(feature = "compress")]
