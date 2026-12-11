@@ -41,7 +41,7 @@ pub(crate) const K_DUMMY: u8 = 0x19;
 ///
 /// Contains metadata about the archive including files, compression blocks,
 /// and internal structure information necessary for decompression.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct Archive {
     /// Offset from beginning of file + SIGNATURE_HEADER_SIZE to packed streams.
     pub(crate) pack_pos: u64,
@@ -57,6 +57,26 @@ pub struct Archive {
     pub stream_map: StreamMap,
     /// Whether this is a solid archive (better compression, slower random access).
     pub is_solid: bool,
+    /// The memory limit in KiB the archive was read with. Readers built from the archive
+    /// apply it to their decoders.
+    pub(crate) memory_limit_kb: usize,
+}
+
+impl Default for Archive {
+    fn default() -> Self {
+        Self {
+            pack_pos: 0,
+            pack_sizes: Vec::new(),
+            pack_crcs_defined: BitSet::default(),
+            pack_crcs: Vec::new(),
+            sub_streams_info: None,
+            blocks: Vec::new(),
+            files: Vec::new(),
+            stream_map: StreamMap::default(),
+            is_solid: false,
+            memory_limit_kb: crate::reader::MAX_MEM_LIMIT_KB,
+        }
+    }
 }
 
 impl Archive {

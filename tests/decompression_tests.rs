@@ -26,6 +26,16 @@ fn decompress_single_empty_file_unencoded_header() {
     assert_eq!(read_to_string(file1_path).unwrap(), "");
 }
 
+/// 7-Zip writes an archive without entries with a header size of 0.
+#[test]
+fn archive_without_a_header_has_no_entries() {
+    let mut source = File::open("tests/resources/empty_7zip.7z").unwrap();
+
+    let archive = Archive::read(&mut source, &Password::empty()).unwrap();
+
+    assert!(archive.files.is_empty());
+}
+
 #[cfg(feature = "util")]
 #[test]
 fn decompress_two_empty_files_unencoded_header() {
