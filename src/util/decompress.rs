@@ -337,49 +337,91 @@ fn decompress_impl<R: Read + Seek>(
         std::fs::create_dir_all(&dest)?;
     }
     seven.for_each_entries(|entry, reader| {
-        let dest_path = safe_join(&dest, entry.name())?;
+        // A directory entry such as `.` names the destination, which already exists.
+        let dest_path =
+            if entry.is_directory() && super::entry_path::names_destination(entry.name()) {
+                dest.clone()
+            } else {
+                safe_join(&dest, entry.name())?
+            };
         extract_fn(entry, reader, &dest_path)
     })?;
 
     Ok(())
 }
 
-/// Joins an untrusted archive entry name onto `dest`, rejecting any path that would
-/// escape the destination directory (Zip-Slip / CWE-22).
+/// Joins an untrusted archive entry name onto `dest` and returns the path to extract the
+/// entry to. Use it to build the path for [`default_entry_extract_fn`] or for your own
+/// extraction code, for example with a [`BlockDecoder`]. Never join `entry.name()` onto
+/// `dest` directly.
 ///
-/// Both `/` and `\` are treated as separators so Windows-style names are validated on
-/// every platform, and any `..`, root, or drive-prefix component causes rejection.
+/// The [`decompress`] helpers call this function for every entry.
+///
+/// # Errors
+/// Returns an error for an entry name that could lead a write outside `dest`
+/// (Zip-Slip / CWE-22):
+/// - a `..`, root or prefix component. Both `/` and `\` are treated as separators on every
+///   platform.
+/// - a name without a normal component, such as `""` or `.`, as it names `dest` itself.
+/// - on Windows, a component with a colon (drive prefix or alternate data stream), with a
+///   trailing dot or space or with a reserved device name such as `CON` or `aux.c`.
+/// - a path that names or passes a symbolic link or junction that already exists below
+///   `dest`.
+///
+/// Also returns the I/O error when the metadata of an existing path component below `dest`
+/// cannot be read, for example when a component is a file and not a directory.
+///
+/// # Example
+/// ```no_run
+/// use std::path::Path;
+///
+/// use sevenz_rust2::{ArchiveReader, Password, default_entry_extract_fn, safe_join};
+///
+/// let dest = Path::new("output");
+/// let mut reader = ArchiveReader::open("archive.7z", Password::empty()).unwrap();
+/// reader
+///     .for_each_entries(|entry, data| {
+///         let path = safe_join(dest, entry.name())?;
+///         default_entry_extract_fn(entry, data, &path)
+///     })
+///     .unwrap();
+/// ```
 #[cfg(not(target_arch = "wasm32"))]
-fn safe_join(dest: &Path, entry_name: &str) -> Result<PathBuf, Error> {
-    use std::path::Component;
+pub fn safe_join(dest: &Path, entry_name: &str) -> Result<PathBuf, Error> {
+    let relative =
+        super::entry_path::entry_relative_path(entry_name, cfg!(windows)).map_err(Error::other)?;
+    let path = dest.join(&relative);
+    if !path.starts_with(dest) {
+        return Err(Error::other(format!(
+            "unsafe entry path escapes destination: {entry_name}"
+        )));
+    }
 
-    // Treat backslashes as separators too, so `..\..\x` from a Windows-authored
-    // archive is caught when extracting on Unix.
-    let normalized = entry_name.replace('\\', "/");
-    let mut result = dest.to_path_buf();
-    for component in Path::new(&normalized).components() {
-        match component {
-            Component::Normal(part) => result.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+    let mut current = dest.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(Error::other(format!(
-                    "unsafe entry path escapes destination: {entry_name}"
+                    "entry path contains a link: {}",
+                    current.to_string_lossy()
                 )));
             }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
         }
     }
-    Ok(result)
+    Ok(path)
 }
 
 /// Default extraction function that handles standard file and directory extraction.
 ///
 /// # Security
 /// `dest` must already be a path you have validated as staying inside your destination
-/// directory. This function only rejects `..` components as a last line of defense;
-/// because it receives the already-joined path it cannot detect an absolute entry name
-/// that discarded the destination root (`root.join("/etc/x")` == `/etc/x`), so do not
-/// build `dest` with `root.join(entry.name())`. Prefer the higher-level [`decompress`]
-/// helpers, which perform the full traversal check for you.
+/// directory. Build it with [`safe_join`]. This function only rejects `..` components as a
+/// last line of defense. It receives the already-joined path and cannot detect an entry
+/// name that discarded the destination root (`root.join("/etc/x")` == `/etc/x`).
 ///
 /// # Arguments
 /// * `entry` - Archive entry being processed

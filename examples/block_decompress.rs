@@ -1,27 +1,6 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 
-use sevenz_rust2::{Archive, BlockDecoder, Password};
-
-/// Joins an untrusted archive entry name onto `dest`, rejecting any path that would escape
-/// the destination directory (Zip-Slip / CWE-22). Always route `entry.name()` through a
-/// check like this instead of using `dest.join(entry.name())`.
-fn safe_join(dest: &Path, entry_name: &str) -> std::io::Result<PathBuf> {
-    let normalized = entry_name.replace('\\', "/");
-    let mut result = dest.to_path_buf();
-    for component in Path::new(&normalized).components() {
-        match component {
-            Component::Normal(part) => result.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("unsafe entry path escapes destination: {entry_name}"),
-                ));
-            }
-        }
-    }
-    Ok(result)
-}
+use sevenz_rust2::{Archive, BlockDecoder, Password, safe_join};
 
 fn main() {
     let mut file = std::fs::File::open("examples/data/sample.7z").unwrap();
