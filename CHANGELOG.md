@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+
+- Bumped `ppmd-rust` to 1.6.
+
 ### Added
 
 - `Lzma2Options::set_progress()` sets a shared counter for the bytes passed to the LZMA2 encoder.
