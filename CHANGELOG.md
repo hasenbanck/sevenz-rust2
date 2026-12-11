@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Lzma2Options::set_progress()` sets a shared counter for the bytes passed to the LZMA2 encoder.
 - `Lzma2Options::set_cancellation()` sets a shared flag that cancels LZMA2 encoding.
 - `EncoderCancelled` is re-exported from `lzma-rust2`.
+- `safe_join()` joins an untrusted entry name onto a destination directory with the checks of the
+  extraction helpers for code that extracts entries itself.
 
 ### Fixed
 
@@ -20,6 +22,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The reader verifies the CRC of an encoded header that is stored in the SubStreamsInfo. A wrong
   password that decrypts the header to valid LZMA data returns `Error::MaybeBadPassword` (#171).
 - `ArchiveWriter` stores the CRC of an encoded header in its block.
+- On Windows the extraction helpers reject an entry name with a drive prefix in a later
+  component such as `a/C:x`, which `PathBuf::push` resolves to the current directory of that
+  drive. They also reject a component with a colon, a trailing dot or space or a reserved device
+  name such as `CON` or `nul.txt`.
+- The extraction helpers reject a file entry with an empty name or another name that resolves to
+  the destination itself, such as `.`. A directory entry with such a name is extracted to the
+  destination.
+- The extraction helpers reject an entry whose path passes a symbolic link or junction that
+  already exists in the destination.
+- The WASM `decompress()` applies the Windows rules for entry names on every host.
 
 ## 0.27.0 - 2026-11-26
 

@@ -1,29 +1,26 @@
-use std::{
-    fs::File,
-    io::Write,
-    path::{Component, Path, PathBuf},
-};
+use std::{io::Read, path::PathBuf};
 
-/// Joins an untrusted archive entry name onto `dest`, rejecting any path that would escape
-/// the destination directory (Zip-Slip / CWE-22). Both `/` and `\` are treated as
-/// separators, and any `..`, root, or drive-prefix component is rejected. Always route
-/// `entry.name()` through a check like this instead of using `dest.join(entry.name())`.
-fn safe_join(dest: &Path, entry_name: &str) -> std::io::Result<PathBuf> {
-    let normalized = entry_name.replace('\\', "/");
-    let mut result = dest.to_path_buf();
-    for component in Path::new(&normalized).components() {
-        match component {
-            Component::Normal(part) => result.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("unsafe entry path escapes destination: {entry_name}"),
-                ));
-            }
+use sevenz_rust2::safe_join;
+
+/// Counts the bytes read from an entry and prints the progress of the whole archive.
+struct ProgressReader<'a> {
+    inner: &'a mut dyn Read,
+    uncompressed_size: &'a mut u64,
+    total_size: u64,
+}
+
+impl Read for ProgressReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read_size = self.inner.read(buf)?;
+        if read_size > 0 {
+            *self.uncompressed_size += read_size as u64;
+            println!(
+                "progress:{:.2}%",
+                (*self.uncompressed_size as f64 / self.total_size as f64) * 100f64
+            );
         }
+        Ok(read_size)
     }
-    Ok(result)
 }
 
 fn main() {
@@ -39,22 +36,13 @@ fn main() {
     let mut uncompressed_size = 0;
     let dest = PathBuf::from("examples/data/sample");
     sz.for_each_entries(|entry, reader| {
-        let mut buf = [0u8; 1024];
         let path = safe_join(&dest, entry.name())?;
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut file = File::create(path).unwrap();
-        loop {
-            let read_size = reader.read(&mut buf)?;
-            if read_size == 0 {
-                break Ok(true);
-            }
-            file.write_all(&buf[..read_size])?;
-            uncompressed_size += read_size;
-            println!(
-                "progress:{:.2}%",
-                (uncompressed_size as f64 / total_size as f64) * 100f64
-            );
-        }
+        let mut reader = ProgressReader {
+            inner: reader,
+            uncompressed_size: &mut uncompressed_size,
+            total_size,
+        };
+        sevenz_rust2::default_entry_extract_fn(entry, &mut reader, &path)
     })
     .unwrap();
 }

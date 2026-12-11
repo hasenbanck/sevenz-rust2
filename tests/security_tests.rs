@@ -48,6 +48,171 @@ fn decompress_rejects_backslash_traversal() {
     );
 }
 
+/// Extracts an archive with a single entry of the given name and asserts that the name is
+/// rejected and that nothing is written to the destination.
+#[cfg(windows)]
+fn assert_entry_name_rejected(name: &str) {
+    let temp = tempdir().unwrap();
+    let dest = temp.path().join("out");
+
+    let bytes = archive_with_entry_name(name);
+    let result = decompress(Cursor::new(bytes.as_slice()), &dest);
+
+    assert!(result.is_err(), "entry name {name:?} must be rejected");
+    let written: Vec<_> = std::fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != "out")
+        .collect();
+    assert!(written.is_empty(), "{name:?} wrote {written:?}");
+    if dest.exists() {
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0, "{name:?}");
+    }
+}
+
+/// On Windows `PathBuf::push` replaces the whole path when the pushed component carries a
+/// drive prefix. A drive after the first component reaches the push as a normal component
+/// and would write the file to the current directory of that drive.
+#[cfg(windows)]
+#[test]
+fn decompress_rejects_drive_prefix_in_later_component() {
+    assert_entry_name_rejected("a/C:pwned.txt");
+    assert_entry_name_rejected("a\\D:pwned.txt");
+    assert_entry_name_rejected("a/C:/pwned.txt");
+}
+
+/// Windows opens a reserved device name in any directory as the device, writes an
+/// alternate data stream for a name with a colon and trims trailing dots and spaces.
+#[cfg(windows)]
+#[test]
+fn decompress_rejects_windows_device_stream_and_trimmed_names() {
+    for name in ["CON", "a/nul.txt", "a/x:stream", "a/b.", "a/b ", "..."] {
+        assert_entry_name_rejected(name);
+    }
+}
+
+/// A directory entry without a normal component names the destination itself. It is
+/// harmless, and the other entries of the archive are extracted.
+#[test]
+fn decompress_accepts_directory_entry_naming_the_destination() {
+    for name in ["", ".", "./"] {
+        let mut bytes = Vec::new();
+        {
+            let mut writer = ArchiveWriter::new(Cursor::new(&mut bytes)).unwrap();
+            writer
+                .push_archive_entry::<&[u8]>(ArchiveEntry::new_directory(name), None)
+                .unwrap();
+            writer
+                .push_archive_entry(ArchiveEntry::new_file("a.txt"), Some(b"data" as &[u8]))
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let temp = tempdir().unwrap();
+        let dest = temp.path().join("out");
+
+        decompress(Cursor::new(bytes.as_slice()), &dest).unwrap();
+
+        assert_eq!(
+            std::fs::read(dest.join("a.txt")).unwrap(),
+            b"data",
+            "{name:?}"
+        );
+    }
+}
+
+/// A file entry without a normal component must not replace a destination that is a
+/// symbolic link.
+#[cfg(unix)]
+#[test]
+fn decompress_keeps_symlinked_destination() {
+    let temp = tempdir().unwrap();
+    let real = temp.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let dest = temp.path().join("out");
+    std::os::unix::fs::symlink(&real, &dest).unwrap();
+
+    let bytes = archive_with_entry_name("");
+    let result = decompress(Cursor::new(bytes.as_slice()), &dest);
+
+    assert!(result.is_err(), "empty entry name must be rejected");
+    assert!(std::fs::symlink_metadata(&dest).unwrap().is_symlink());
+}
+
+/// Creates `outside/victim.txt` and a destination `out` that holds the symbolic link
+/// `out/link` to `outside`.
+#[cfg(unix)]
+fn destination_with_symlink(temp: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let outside = temp.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("victim.txt"), b"keep").unwrap();
+    let dest = temp.join("out");
+    std::fs::create_dir(&dest).unwrap();
+    std::os::unix::fs::symlink(&outside, dest.join("link")).unwrap();
+    (dest, outside)
+}
+
+/// A symbolic link inside the destination must not lead an entry outside of it.
+#[cfg(unix)]
+#[test]
+fn decompress_does_not_follow_symlink_in_destination() {
+    for name in ["link/victim.txt", "link/new/x.txt"] {
+        let temp = tempdir().unwrap();
+        let (dest, outside) = destination_with_symlink(temp.path());
+
+        let bytes = archive_with_entry_name(name);
+        let result = decompress(Cursor::new(bytes.as_slice()), &dest);
+
+        assert!(result.is_err(), "{name:?} must be rejected");
+        assert_eq!(std::fs::read(outside.join("victim.txt")).unwrap(), b"keep");
+        assert!(!outside.join("new").exists(), "{name:?}");
+    }
+}
+
+/// A directory entry must not create a directory through a symbolic link.
+#[cfg(unix)]
+#[test]
+fn decompress_does_not_create_directory_through_symlink() {
+    let temp = tempdir().unwrap();
+    let (dest, outside) = destination_with_symlink(temp.path());
+
+    let mut bytes = Vec::new();
+    {
+        let mut writer = ArchiveWriter::new(Cursor::new(&mut bytes)).unwrap();
+        writer
+            .push_archive_entry::<&[u8]>(ArchiveEntry::new_directory("link/newdir"), None)
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let result = decompress(Cursor::new(bytes.as_slice()), &dest);
+
+    assert!(result.is_err(), "directory entry must be rejected");
+    assert!(!outside.join("newdir").exists());
+}
+
+/// The path a custom extract function receives must not be a symbolic link that points
+/// outside the destination.
+#[cfg(unix)]
+#[test]
+fn decompress_does_not_pass_symlink_to_extract_fn() {
+    let temp = tempdir().unwrap();
+    let (dest, outside) = destination_with_symlink(temp.path());
+    std::os::unix::fs::symlink(outside.join("victim.txt"), dest.join("file")).unwrap();
+
+    let bytes = archive_with_entry_name("file");
+    let result = sevenz_rust2::decompress_with_extract_fn(
+        Cursor::new(bytes.as_slice()),
+        &dest,
+        |_, reader, path| {
+            let mut file = std::fs::File::create(path)?;
+            std::io::copy(reader, &mut file)?;
+            Ok(true)
+        },
+    );
+
+    assert!(result.is_err(), "symlink entry path must be rejected");
+    assert_eq!(std::fs::read(outside.join("victim.txt")).unwrap(), b"keep");
+}
+
 const SEVEN_Z_SIGNATURE: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 
 /// CRC-32/ISO-HDLC over the start/next headers, reusing the crate's own `crc32fast`
