@@ -68,6 +68,21 @@ impl Block {
     pub fn ordered_coder_iter(&self) -> OrderedCoderIter<'_> {
         OrderedCoderIter::new(self)
     }
+
+    /// Returns how the coders are connected, as `(in_index, out_index)` pairs: the output
+    /// stream `out_index` feeds the input stream `in_index`.
+    ///
+    /// Input and output streams are numbered across the block in coder order, each coder taking
+    /// as many numbers as [`Coder::num_in_streams`] and [`Coder::num_out_streams`] say.
+    pub fn bind_pairs(&self) -> impl ExactSizeIterator<Item = (u64, u64)> + '_ {
+        self.bind_pairs.iter().map(|bp| (bp.in_index, bp.out_index))
+    }
+
+    /// Returns the input stream each packed stream of this block feeds, in the order the packed
+    /// streams are stored in the archive.
+    pub fn packed_streams(&self) -> &[u64] {
+        &self.packed_streams
+    }
 }
 
 /// Represents a single coder within a compression block.
@@ -97,6 +112,16 @@ impl Coder {
     /// [`encoder_method_id`](Self::encoder_method_id).
     pub fn properties(&self) -> &[u8] {
         &self.properties
+    }
+
+    /// Returns how many input streams this coder reads: four for BCJ2, one for most methods.
+    pub fn num_in_streams(&self) -> u64 {
+        self.num_in_streams
+    }
+
+    /// Returns how many output streams this coder writes.
+    pub fn num_out_streams(&self) -> u64 {
+        self.num_out_streams
     }
 
     pub(crate) fn decompression_method_id_mut(&mut self) -> &mut [u8] {
