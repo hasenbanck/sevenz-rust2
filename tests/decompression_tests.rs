@@ -7,7 +7,7 @@ use std::{
 
 #[cfg(feature = "util")]
 use sevenz_rust2::decompress_file;
-use sevenz_rust2::{Archive, ArchiveReader, BlockDecoder, Password};
+use sevenz_rust2::{Archive, ArchiveReader, BlockDecoder, EncoderMethod, Password};
 #[cfg(feature = "util")]
 use tempfile::tempdir;
 
@@ -242,6 +242,42 @@ fn decompress_zstdmt_lz4_file() {
             .unwrap()
             .contains("Apache License")
     );
+}
+
+#[test]
+fn test_bcj2_stream_layout() {
+    let mut file = File::open("tests/resources/7za433_7zip_lzma2_bcj2.7z").unwrap();
+    let archive = Archive::read(&mut file, &Password::empty()).unwrap();
+    let (block, bcj2) = archive
+        .blocks
+        .iter()
+        .find_map(|b| {
+            let at = b
+                .coders
+                .iter()
+                .position(|c| c.encoder_method_id() == EncoderMethod::ID_BCJ2)?;
+            Some((b, at))
+        })
+        .unwrap();
+    assert_eq!(block.coders[bcj2].num_in_streams(), 4);
+    assert_eq!(block.coders[bcj2].num_out_streams(), 1);
+
+    let inputs: u64 = block.coders.iter().map(|c| c.num_in_streams()).sum();
+    let outputs: u64 = block.coders.iter().map(|c| c.num_out_streams()).sum();
+    let pairs: Vec<(u64, u64)> = block.bind_pairs().collect();
+    // Every output but the block's last one feeds an input, and every input is fed by either
+    // another coder or a packed stream.
+    assert_eq!(pairs.len() as u64, outputs - 1);
+    assert_eq!(pairs.len() + block.packed_streams().len(), inputs as usize);
+    let first_in: u64 = block.coders[..bcj2]
+        .iter()
+        .map(|c| c.num_in_streams())
+        .sum();
+    for input in first_in..first_in + 4 {
+        let fed_by_coder = pairs.iter().any(|&(i, _)| i == input);
+        let fed_by_pack = block.packed_streams().contains(&input);
+        assert!(fed_by_coder != fed_by_pack, "input {input}");
+    }
 }
 
 #[test]
