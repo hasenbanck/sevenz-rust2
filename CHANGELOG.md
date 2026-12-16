@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- `Block::bind_pairs()` and `Block::packed_streams()` return how a block's coders and packed
+  streams are connected, and `Coder::num_in_streams()` and `Coder::num_out_streams()` return a
+  coder's stream counts, so callers can tell which packed stream feeds each input of a coder
+  such as BCJ2.
+
 ## 0.28.0 - 2026-12-11
 
 ### Changed
