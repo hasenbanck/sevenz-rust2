@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 0.29.0 - 2026-12-20
+
+### Changed
+
+- Bumped `lzma-rust2` to 0.27.
+
 ### Added
 
 - `Block::bind_pairs()` and `Block::packed_streams()` return how a block's coders and packed
