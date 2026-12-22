@@ -15,7 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for each archive that is written or opened and takes about 10 ms on a CPU with SHA extensions.
 - A `Password` keeps the AES keys derived from it, and its clones share them. Several encrypted
   archives that are written or read in turns each derive their key once. A single process-wide
-  slot held the last key before, and such archives derived the key again for each block.
+  slot held the last key before, and such archives derived the key again for each block. Create
+  one `Password` and clone it to open an archive several times. A new `Password` derives the key
+  again.
 - A dropped `Password` overwrites its bytes with zeros. The AES keys derived from it are
   overwritten when its last clone is dropped.
 - Breaking change: `compress_encrypted()` and `compress_to_path_encrypted()` return
