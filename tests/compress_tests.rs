@@ -703,6 +703,21 @@ fn encrypted_prepared_blocks_and_header_use_distinct_ivs() {
     assert_blocks_and_header_use_distinct_ivs(&bytes, &password, &content);
 }
 
+#[cfg(all(feature = "compress", feature = "aes256"))]
+#[test]
+fn debug_output_of_an_aes_configuration_holds_no_password() {
+    use sevenz_rust2::{EncoderConfiguration, Password, encoder_options::AesEncoderOptions};
+
+    // The password bytes are 0xE9 and 0xEA, which are 233 and 234 in the output of a byte list.
+    let password = Password::from_raw(&[0xE9, 0xEA]);
+    let configuration: EncoderConfiguration = AesEncoderOptions::new(password).into();
+    let output = format!("{configuration:?}");
+
+    assert!(output.contains("Aes"), "{output}");
+    assert!(!output.contains("233"), "{output}");
+    assert!(!output.contains("234"), "{output}");
+}
+
 /// The properties of the AES coder store the work factor in six bits, and the value 63 selects a
 /// key without hashing. The writer rejects every work factor above the limit of the reader.
 #[cfg(all(feature = "compress", feature = "aes256"))]
