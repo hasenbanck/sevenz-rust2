@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ArchiveWriter` and `prepare_block()` encrypt each block and the encrypted header with a random
   IV of their own. Blocks with the same content shared one IV and produced the same encrypted
   data, which revealed that the files are identical.
+- The AES encoder accepts more than 4 GiB of data for one block in a build with overflow checks.
+  It panicked there on an unused byte counter.
 
 ## 0.29.0 - 2026-12-20
 
