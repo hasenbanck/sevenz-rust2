@@ -142,11 +142,16 @@ impl<W: Write + Seek> ArchiveWriter<W> {
     /// Whether to enable the encryption of the header. Default is `true`.
     ///
     /// The header is encrypted with the AES options of the content methods. When the content
-    /// methods hold none, the AES options of the first encrypted block are used, for example of a
-    /// block from [`prepare_block`]. An archive without AES options has a header in clear.
+    /// methods hold none, the AES options of the first block that [`prepare_block`] encrypted are
+    /// used. The password of these options opens the archive. An archive without AES options has
+    /// a header in clear.
+    ///
+    /// A block copied with [`push_raw_block`](Self::push_raw_block) carries no AES options. An
+    /// archive of copied encrypted blocks has a header in clear unless the content methods hold
+    /// AES options with the password of the source archive.
     ///
     /// The header holds the names, sizes and times of the entries. With `false` they are readable
-    /// without the password.
+    /// without the password, and each encrypted block is read with its own password.
     pub fn set_encrypt_header(&mut self, enabled: bool) {
         self.encrypt_header = enabled;
     }
@@ -304,6 +309,11 @@ impl<W: Write + Seek> ArchiveWriter<W> {
     /// [`push_archive_entry`](Self::push_archive_entry) and no reader.
     ///
     /// `archive` must be the one `source` holds, as [`Archive::read`] parsed it.
+    ///
+    /// An encrypted block stays encrypted with the password of its source archive. The copy
+    /// carries no AES options for the header of this archive. Set content methods that hold
+    /// `AesEncoderOptions` with that password to encrypt the header. Without them the header is
+    /// written in clear and the entry names are readable without the password.
     ///
     /// # Errors
     /// If `block_index` is out of range, the archive has no stream map for the block (it has no
