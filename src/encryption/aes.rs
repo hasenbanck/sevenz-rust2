@@ -458,7 +458,7 @@ mod tests {
         let mut encoded = vec![];
         let writer = Cursor::new(&mut encoded);
         let password: Password = "1234".into();
-        let options = AesEncoderOptions::new(password.clone());
+        let options = AesEncoderOptions::new(password.clone()).with_random_iv();
         let mut enc = Aes256Sha256Encoder::new(writer, &options).unwrap();
         enc.write_all(original).expect("encode data");
         let _ = enc.write(&[]).unwrap();
