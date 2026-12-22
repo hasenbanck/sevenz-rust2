@@ -301,6 +301,14 @@ pub(crate) struct Aes256Sha256Encoder<W> {
 #[cfg(feature = "compress")]
 impl<W> Aes256Sha256Encoder<W> {
     pub(crate) fn new(output: W, options: &AesEncoderOptions) -> Result<Self, crate::Error> {
+        // The properties store the work factor in six bits, and the value 63 selects a key
+        // without hashing. A value above the limit would be written as a weaker one.
+        if options.num_cycles_power > MAX_AES_CYCLES_POWER {
+            return Err(crate::Error::other(
+                "AES num_cycles_power exceeds the supported maximum",
+            ));
+        }
+
         let (key, iv) = crate::encryption::aes::get_aes_key(
             &options.properties(),
             options.password.as_slice(),

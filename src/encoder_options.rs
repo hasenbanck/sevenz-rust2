@@ -420,8 +420,8 @@ pub struct AesEncoderOptions {
     pub salt: [u8; 16],
     /// Work factor of the key derivation. The key is derived from the password with
     /// `2^num_cycles_power` rounds of SHA-256. Each additional round raises the cost of a password
-    /// guess and the time to open the archive. The default is 19, the value 7-Zip writes. Readers
-    /// of this crate accept values up to 24.
+    /// guess and the time to open the archive. The default is 19, the value 7-Zip writes. The
+    /// writer and the reader of this crate accept values up to 24.
     pub num_cycles_power: u8,
     /// Initialization vector of one block or of the encrypted header. The writer draws a random
     /// IV for each of them.
