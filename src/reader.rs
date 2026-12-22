@@ -1914,7 +1914,7 @@ pub struct ArchiveReader<R: Read + Seek> {
     index: OnceLock<Vec<usize>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl ArchiveReader<File> {
     /// Opens a 7z archive file at the given `path` and creates a [`ArchiveReader`] to read it.
     #[inline]
