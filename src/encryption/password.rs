@@ -94,9 +94,13 @@ impl Drop for DerivedKeys {
 /// let password: Password = "a password string".into();
 /// ```
 ///
+/// A password keeps the AES keys derived from it, and its clones share them. Create one password
+/// and clone it for each use. A new password derives its key again, which takes the full time
+/// of the key derivation.
+///
 /// A dropped password overwrites its bytes with zeros. The AES keys derived from it are
-/// overwritten when its last clone is dropped. Copies on the stack and the state of a running
-/// cipher keep their content.
+/// overwritten when its last clone is dropped. Copies on the stack and the key schedule of a
+/// cipher keep their content, also after the cipher is dropped.
 #[derive(Default, Clone)]
 pub struct Password {
     bytes: Vec<u8>,
