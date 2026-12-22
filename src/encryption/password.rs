@@ -3,6 +3,16 @@ use std::sync::{Arc, Mutex};
 
 use crate::ByteWriter;
 
+/// Overwrites `bytes` with zeros. The volatile writes and the fence keep the compiler from
+/// removing writes to memory that is freed right after.
+fn zeroize(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned and exclusive reference to a `u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Number of derived keys a password holds. One archive uses one salt and one work factor in
 /// almost every case.
 #[cfg(feature = "aes256")]
@@ -56,6 +66,19 @@ impl DerivedKeys {
         self.keys[self.next] = Some(entry);
         self.next = (self.next + 1) % MAX_DERIVED_KEYS;
     }
+
+    fn zeroize(&mut self) {
+        for entry in self.keys.iter_mut().flatten() {
+            zeroize(&mut entry.key);
+        }
+    }
+}
+
+#[cfg(feature = "aes256")]
+impl Drop for DerivedKeys {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 /// A password used for password protected, encrypted files.
@@ -70,6 +93,10 @@ impl DerivedKeys {
 ///
 /// let password: Password = "a password string".into();
 /// ```
+///
+/// A dropped password overwrites its bytes with zeros. The AES keys derived from it are
+/// overwritten when its last clone is dropped. Copies on the stack and the state of a running
+/// cipher keep their content.
 #[derive(Default, Clone)]
 pub struct Password {
     bytes: Vec<u8>,
@@ -77,6 +104,12 @@ pub struct Password {
     /// with the last clone. An empty password holds none, and its creation allocates no memory.
     #[cfg(feature = "aes256")]
     derived_keys: Option<Arc<Mutex<DerivedKeys>>>,
+}
+
+impl Drop for Password {
+    fn drop(&mut self) {
+        zeroize(&mut self.bytes);
+    }
 }
 
 impl PartialEq for Password {
@@ -174,6 +207,25 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn zeroize_overwrites_all_bytes() {
+        let mut bytes = [0xA5_u8; 37];
+        zeroize(&mut bytes);
+        assert_eq!(bytes, [0; 37]);
+    }
+
+    #[test]
+    fn derived_keys_are_overwritten() {
+        let mut derived_keys = DerivedKeys::default();
+        derived_keys.insert(19, b"salt-a", [1; 32]);
+        derived_keys.insert(19, b"salt-b", [2; 32]);
+
+        derived_keys.zeroize();
+
+        assert_eq!(derived_keys.find(19, b"salt-a"), Some([0; 32]));
+        assert_eq!(derived_keys.find(19, b"salt-b"), Some([0; 32]));
+    }
 
     #[test]
     fn alternating_salts_derive_each_key_once() {
