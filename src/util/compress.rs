@@ -31,6 +31,10 @@ pub fn compress<W: Write + Seek>(src: impl AsRef<Path>, dest: W) -> Result<W, Er
 
 /// Compresses a source file or directory to a destination writer with password encryption.
 ///
+/// The key is derived from the password with the default work factor of
+/// [`AesEncoderOptions`]. Use [`ArchiveWriter`] with [`AesEncoderOptions::num_cycles_power`] to
+/// set a different work factor.
+///
 /// Symbolic links inside a source directory are followed. A link that creates a cycle is
 /// an error and a link without a target is skipped.
 ///
@@ -88,6 +92,10 @@ pub fn compress_to_path(src: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result
 /// Compresses a source file or directory to a destination file path with password encryption.
 ///
 /// This is a convenience function that handles file creation automatically.
+///
+/// The key is derived from the password with the default work factor of
+/// [`AesEncoderOptions`]. Use [`ArchiveWriter`] with [`AesEncoderOptions::num_cycles_power`] to
+/// set a different work factor.
 ///
 /// Symbolic links inside a source directory are followed. A link that creates a cycle is
 /// an error and a link without a target is skipped.

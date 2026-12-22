@@ -420,7 +420,10 @@ pub struct AesEncoderOptions {
     pub iv: [u8; 16],
     /// Salt for key derivation.
     pub salt: [u8; 16],
-    /// Number of cycles power for key derivation.
+    /// Work factor of the key derivation. The key is derived from the password with
+    /// `2^num_cycles_power` rounds of SHA-256. Each additional round raises the cost of a password
+    /// guess and the time to open the archive. The default is 19, the value 7-Zip writes. Readers
+    /// of this crate accept values up to 24.
     pub num_cycles_power: u8,
 }
 
@@ -428,7 +431,7 @@ pub struct AesEncoderOptions {
 impl AesEncoderOptions {
     /// Creates new AES encoder options with the specified password.
     ///
-    /// Generates random IV and salt values automatically.
+    /// Generates random IV and salt values automatically and sets `num_cycles_power` to 19.
     ///
     /// # Arguments
     /// * `password` - Password for encryption
@@ -443,7 +446,7 @@ impl AesEncoderOptions {
             password,
             iv,
             salt,
-            num_cycles_power: 8,
+            num_cycles_power: 19,
         }
     }
 

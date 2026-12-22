@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+
+- `AesEncoderOptions::new()` sets `num_cycles_power` to 19, the value 7-Zip writes. The key
+  derivation of a new encrypted archive runs 2^19 rounds of SHA-256, which raises the cost of a
+  password guess. Archives written by earlier releases used 2^8 rounds.
+
 ## 0.29.0 - 2026-12-20
 
 ### Changed
