@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `Password` keeps the AES keys derived from it, and its clones share them. Several encrypted
   archives that are written or read in turns each derive their key once. A single process-wide
   slot held the last key before, and such archives derived the key again for each block.
+- Breaking change: `compress_encrypted()` and `compress_to_path_encrypted()` return
+  `Error::PasswordRequired` for an empty password. They wrote an archive without encryption
+  before.
 - Breaking change: Removed the public field `AesEncoderOptions::iv`. The writer draws the IV.
   `AesEncoderOptions` holds a private field and is created with `AesEncoderOptions::new()`. A
   struct literal no longer compiles.

@@ -703,6 +703,22 @@ fn encrypted_prepared_blocks_and_header_use_distinct_ivs() {
     assert_blocks_and_header_use_distinct_ivs(&bytes, &password, &content);
 }
 
+#[cfg(all(feature = "compress", feature = "util", feature = "aes256"))]
+#[test]
+fn encrypting_helpers_reject_an_empty_password() {
+    let temp_dir = tempdir().unwrap();
+    let source = temp_dir.path().join("file.txt");
+    std::fs::write(&source, "content").unwrap();
+
+    let result = compress_encrypted(&source, Cursor::new(Vec::new()), Password::empty());
+    assert!(matches!(result, Err(Error::PasswordRequired)));
+
+    let dest = temp_dir.path().join("out").join("archive.7z");
+    let result = compress_to_path_encrypted(&source, &dest, Password::empty());
+    assert!(matches!(result, Err(Error::PasswordRequired)));
+    assert!(!dest.exists(), "an archive file was created");
+}
+
 /// A writer without an AES content method encrypts the header with the AES options of an
 /// encrypted prepared block. The entry names are readable with the password alone.
 #[cfg(all(feature = "compress", feature = "aes256"))]
