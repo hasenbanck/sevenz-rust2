@@ -65,7 +65,7 @@ pub fn decompress<R: Read + Seek>(src_reader: R, dest: impl AsRef<Path>) -> Resu
 /// * `src_reader` - Reader containing the archive data
 /// * `dest` - Path to the destination directory where files will be extracted
 /// * `extract_fn` - Custom function to handle each archive entry during extraction
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn decompress_with_extract_fn<R: Read + Seek>(
     src_reader: R,
     dest: impl AsRef<Path>,
@@ -86,7 +86,7 @@ pub fn decompress_with_extract_fn<R: Read + Seek>(
 /// * `src_path` - Path to the encrypted source archive file
 /// * `dest` - Path to the destination directory where files will be extracted
 /// * `password` - Password to decrypt the archive
-#[cfg(all(feature = "aes256", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "aes256", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub fn decompress_file_with_password(
     src_path: impl AsRef<Path>,
     dest: impl AsRef<Path>,
@@ -103,7 +103,7 @@ pub fn decompress_file_with_password(
 /// * `src_reader` - Reader containing the encrypted archive data
 /// * `dest` - Path to the destination directory where files will be extracted
 /// * `password` - Password to decrypt the archive
-#[cfg(all(feature = "aes256", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "aes256", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub fn decompress_with_password<R: Read + Seek>(
     src_reader: R,
     dest: impl AsRef<Path>,
@@ -128,7 +128,7 @@ pub fn decompress_with_password<R: Read + Seek>(
 /// * `dest` - Path to the destination directory where files will be extracted
 /// * `password` - Password to decrypt the archive
 /// * `extract_fn` - Custom function to handle each archive entry during extraction
-#[cfg(all(feature = "aes256", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "aes256", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub fn decompress_with_extract_fn_and_password<R: Read + Seek>(
     src_reader: R,
     dest: impl AsRef<Path>,
@@ -210,7 +210,7 @@ pub fn decompress_with_extract_fn_and_limits<R: Read + Seek>(
 /// * `password` - Password to decrypt the archive
 /// * `limits` - Limits the archive must stay within
 /// * `extract_fn` - Custom function to handle each archive entry during extraction
-#[cfg(all(feature = "aes256", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "aes256", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub fn decompress_with_extract_fn_password_and_limits<R: Read + Seek>(
     src_reader: R,
     dest: impl AsRef<Path>,
@@ -221,7 +221,7 @@ pub fn decompress_with_extract_fn_password_and_limits<R: Read + Seek>(
     decompress_impl(src_reader, dest, password, limits, extract_fn)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn decompress_impl<R: Read + Seek>(
     mut src_reader: R,
     dest: impl AsRef<Path>,
@@ -288,7 +288,7 @@ fn decompress_impl<R: Read + Seek>(
 ///     })
 ///     .unwrap();
 /// ```
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn safe_join(dest: &Path, entry_name: &str) -> Result<PathBuf, Error> {
     let relative =
         super::entry_path::entry_relative_path(entry_name, cfg!(windows)).map_err(Error::other)?;
@@ -329,7 +329,7 @@ pub fn safe_join(dest: &Path, entry_name: &str) -> Result<PathBuf, Error> {
 /// * `entry` - Archive entry being processed
 /// * `reader` - Reader for the entry's data
 /// * `dest` - Destination path for the entry (already validated by the caller)
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn default_entry_extract_fn(
     entry: &ArchiveEntry,
     reader: &mut dyn Read,

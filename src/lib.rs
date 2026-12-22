@@ -72,9 +72,9 @@ pub use error::Error;
 pub use lzma_rust2::EncoderCancelled;
 pub use reader::{ArchiveReader, BlockDecoder, EntryDecision};
 pub use time::NtTime;
-#[cfg(all(feature = "compress", feature = "util", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "compress", feature = "util", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub use util::compress::*;
-#[cfg(all(feature = "util", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "util", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub use util::decompress::*;
 #[cfg(feature = "util")]
 pub use util::limits::ExtractLimits;

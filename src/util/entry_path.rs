@@ -46,7 +46,7 @@ pub(crate) fn entry_relative_path(entry_name: &str, windows: bool) -> Result<Pat
 
 /// Returns whether the entry name has no component other than `.`, so that it names the
 /// destination itself.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn names_destination(entry_name: &str) -> bool {
     let normalized = entry_name.replace('\\', "/");
     Path::new(&normalized)
