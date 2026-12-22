@@ -64,40 +64,26 @@ fn test_unread_entry_data_of_an_encrypted_solid_block() {
     assert_eq!(second, Some(expected));
 }
 
-#[cfg(all(feature = "aes256", feature = "compress"))]
+#[cfg(feature = "aes256")]
 #[test]
 fn test_wrong_password_that_decodes_the_header_cleanly() {
-    use std::io::Cursor;
+    use sevenz_rust2::{ArchiveReader, Error, Password};
 
-    use sevenz_rust2::{
-        ArchiveEntry, ArchiveReader, ArchiveWriter, EncoderMethod, Error, Password,
-        encoder_options::AesEncoderOptions,
-    };
-
-    // With this salt and IV the wrong password "wrong" decrypts the encrypted header to bytes that
-    // LZMA decodes to the declared size without an error. Only the header CRC reveals the wrong
+    // The wrong password "wrong" decrypts the encrypted header of the archive to bytes that LZMA
+    // decodes to the declared size without an error. Only the header CRC reveals the wrong
     // password.
-    let mut aes = AesEncoderOptions::new(Password::from("s3cr3t"));
-    aes.salt = [0; 16];
-    aes.iv = [0; 16];
-    aes.iv[..4].copy_from_slice(&5298u32.to_le_bytes());
-
-    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
-    writer.set_content_methods(vec![aes.into(), EncoderMethod::LZMA2.into()]);
-    writer
-        .push_archive_entry(
-            ArchiveEntry::new_file("otelcol"),
-            Some(Cursor::new(&b"the-program"[..])),
-        )
-        .unwrap();
-    let bytes = writer.finish().unwrap().into_inner();
-
-    match ArchiveReader::new(Cursor::new(bytes.as_slice()), Password::from("wrong")) {
-        Err(Error::MaybeBadPassword(_)) => {}
+    let path = "tests/resources/wrong_password_clean_header.bin";
+    match ArchiveReader::open(path, Password::from("wrong")) {
+        Err(Error::MaybeBadPassword(error)) => {
+            assert!(
+                error.to_string().contains("ChecksumVerificationFailed"),
+                "expected a checksum error, got {error:?}"
+            );
+        }
         other => panic!("expected MaybeBadPassword, got {:?}", other.err()),
     }
 
-    let mut reader = ArchiveReader::new(Cursor::new(bytes.as_slice()), "s3cr3t".into()).unwrap();
+    let mut reader = ArchiveReader::open(path, "s3cr3t".into()).unwrap();
     assert_eq!(reader.read_file("otelcol").unwrap(), b"the-program");
 }
 

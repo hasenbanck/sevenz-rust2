@@ -416,8 +416,6 @@ impl Default for ZstandardOptions {
 pub struct AesEncoderOptions {
     /// Password for encryption.
     pub password: Password,
-    /// Initialization vector for encryption.
-    pub iv: [u8; 16],
     /// Salt for key derivation.
     pub salt: [u8; 16],
     /// Work factor of the key derivation. The key is derived from the password with
@@ -425,28 +423,40 @@ pub struct AesEncoderOptions {
     /// guess and the time to open the archive. The default is 19, the value 7-Zip writes. Readers
     /// of this crate accept values up to 24.
     pub num_cycles_power: u8,
+    /// Initialization vector of one block or of the encrypted header. The writer draws a random
+    /// IV for each of them.
+    iv: Option<[u8; 16]>,
 }
 
 #[cfg(feature = "aes256")]
 impl AesEncoderOptions {
     /// Creates new AES encoder options with the specified password.
     ///
-    /// Generates random IV and salt values automatically and sets `num_cycles_power` to 19.
+    /// Generates a random salt and sets `num_cycles_power` to 19. The writer draws a random IV
+    /// for each block and for the encrypted header.
     ///
     /// # Arguments
     /// * `password` - Password for encryption
     pub fn new(password: Password) -> Self {
-        let mut iv = [0; 16];
-        getrandom::fill(&mut iv).expect("Can't generate IV");
-
         let mut salt = [0; 16];
         getrandom::fill(&mut salt).expect("Can't generate salt");
 
         Self {
             password,
-            iv,
             salt,
             num_cycles_power: 19,
+            iv: None,
+        }
+    }
+
+    /// Returns the options with a new random IV.
+    pub(crate) fn with_random_iv(&self) -> Self {
+        let mut iv = [0; 16];
+        getrandom::fill(&mut iv).expect("Can't generate IV");
+
+        Self {
+            iv: Some(iv),
+            ..self.clone()
         }
     }
 
@@ -459,10 +469,11 @@ impl AesEncoderOptions {
     #[inline]
     pub(crate) fn write_properties(&self, props: &mut [u8]) {
         assert!(props.len() >= 34);
+        let iv = self.iv.expect("the writer sets the IV of each block");
         props[0] = (self.num_cycles_power & 0x3F) | 0xC0;
         props[1] = 0xFF;
         props[2..18].copy_from_slice(&self.salt);
-        props[18..34].copy_from_slice(&self.iv);
+        props[18..34].copy_from_slice(&iv);
     }
 }
 

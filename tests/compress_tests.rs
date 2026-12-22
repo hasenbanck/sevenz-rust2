@@ -550,6 +550,78 @@ fn encrypted_file_header_requires_password_to_read() {
     );
 }
 
+/// Two blocks with the same content and the encrypted header each get an IV of their own. The
+/// packed streams of the two blocks differ.
+#[cfg(all(feature = "compress", feature = "aes256"))]
+#[test]
+fn encrypted_blocks_and_header_use_distinct_ivs() {
+    use std::io::Cursor;
+
+    use sevenz_rust2::{
+        Archive, ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password,
+        encoder_options::AesEncoderOptions,
+    };
+
+    let content = [0x5A_u8; 4096];
+    let password = Password::new("test");
+
+    let mut bytes = Vec::new();
+    {
+        let mut writer = ArchiveWriter::new(Cursor::new(&mut bytes)).unwrap();
+        writer.set_content_methods(vec![
+            AesEncoderOptions::new(password.clone()).into(),
+            EncoderConfiguration::new(EncoderMethod::COPY),
+        ]);
+        for name in ["a.bin", "b.bin"] {
+            writer
+                .push_archive_entry(ArchiveEntry::new_file(name), Some(content.as_slice()))
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    let archive = Archive::read(&mut Cursor::new(bytes.as_slice()), &password).unwrap();
+    assert_eq!(archive.blocks.len(), 2);
+
+    // The properties of the AES coder hold two header bytes, the salt and the IV.
+    let aes_properties: Vec<&[u8]> = archive
+        .blocks
+        .iter()
+        .map(|block| {
+            block
+                .coders
+                .iter()
+                .map(|coder| coder.properties())
+                .find(|properties| properties.len() == 34)
+                .expect("block has an AES coder")
+        })
+        .collect();
+    let salt = &aes_properties[0][2..18];
+    let block_ivs: Vec<&[u8]> = aes_properties.iter().map(|p| &p[18..34]).collect();
+    assert_ne!(block_ivs[0], block_ivs[1], "blocks share an IV");
+
+    // The end header stores the AES coder of the encrypted header in clear. It holds the last
+    // copy of the salt in the file, and the IV follows the salt.
+    let salt_position = bytes
+        .windows(16)
+        .rposition(|window| window == salt)
+        .expect("end header holds the salt");
+    let header_iv = &bytes[salt_position + 16..salt_position + 32];
+    for block_iv in &block_ivs {
+        assert_ne!(*block_iv, header_iv, "a block shares the IV of the header");
+    }
+
+    let first = 32 + archive.pack_pos() as usize;
+    let sizes = archive.pack_sizes();
+    let second = first + sizes[0] as usize;
+    assert_eq!(sizes[0], sizes[1]);
+    assert_ne!(
+        bytes[first..second],
+        bytes[second..second + sizes[1] as usize],
+        "identical blocks have identical packed streams"
+    );
+}
+
 #[cfg(all(feature = "compress", feature = "util"))]
 #[test]
 fn compress_path_does_not_emit_root_dir_entry() {

@@ -180,15 +180,14 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         if !entry.is_directory
             && let Some(mut r) = reader
         {
+            let methods = block_methods(&self.content_methods);
             let mut compressed_len = 0;
             let mut compressed = CompressWrapWriter::new(&mut self.output, &mut compressed_len);
 
-            let mut more_sizes: Vec<Rc<Cell<usize>>> =
-                Vec::with_capacity(self.content_methods.len() - 1);
+            let mut more_sizes: Vec<Rc<Cell<usize>>> = Vec::with_capacity(methods.len() - 1);
 
             let (crc, size) = {
-                let mut w =
-                    Self::create_writer(&self.content_methods, &mut compressed, &mut more_sizes)?;
+                let mut w = Self::create_writer(&methods, &mut compressed, &mut more_sizes)?;
                 let mut write_len = 0;
                 let mut w = CompressWrapWriter::new(&mut w, &mut write_len);
                 let mut buf = [0u8; 4096];
@@ -228,8 +227,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             sizes.extend(more_sizes.iter().map(|s| s.get() as u64));
             sizes.push(size as u64);
 
-            self.unpack_info
-                .add(self.content_methods.clone(), sizes, crc);
+            self.unpack_info.add(methods, sizes, crc);
 
             self.files.push(entry);
             return Ok(());
@@ -441,11 +439,11 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let mut r = SeqReader::new(reader);
         let mut compressed_len = 0;
         let mut compressed = CompressWrapWriter::new(&mut self.output, &mut compressed_len);
-        let content_methods = &self.content_methods;
+        let content_methods = block_methods(&self.content_methods);
         let mut more_sizes: Vec<Rc<Cell<usize>>> = Vec::with_capacity(content_methods.len() - 1);
 
         let (crc, size) = {
-            let mut w = Self::create_writer(content_methods, &mut compressed, &mut more_sizes)?;
+            let mut w = Self::create_writer(&content_methods, &mut compressed, &mut more_sizes)?;
             let mut write_len = 0;
             let mut w = CompressWrapWriter::new(&mut w, &mut write_len);
             let mut buf = [0u8; 4096];
@@ -496,7 +494,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         sizes.push(size as u64);
 
         self.unpack_info.add_multiple(
-            content_methods.clone(),
+            content_methods,
             sizes,
             crc,
             sub_stream_sizes.len() as u64,
@@ -598,7 +596,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
 
         methods.push(EncoderConfiguration::new(EncoderMethod::LZMA));
 
-        let methods = Arc::new(methods);
+        let methods = block_methods(&Arc::new(methods));
 
         let mut encoded_data = Vec::with_capacity(size as usize / 2);
 
@@ -887,6 +885,29 @@ impl PreparedBlock {
     }
 }
 
+/// Returns the methods for one block or for the encrypted header. An AES method gets a new random
+/// IV. Each block and the header are then encrypted with an IV of their own.
+fn block_methods(methods: &Arc<Vec<EncoderConfiguration>>) -> Arc<Vec<EncoderConfiguration>> {
+    #[cfg(feature = "aes256")]
+    {
+        use crate::encoder_options::EncoderOptions;
+
+        let is_aes =
+            |method: &EncoderConfiguration| matches!(&method.options, Some(EncoderOptions::Aes(_)));
+        if methods.iter().any(is_aes) {
+            let mut methods = methods.as_ref().clone();
+            for method in methods.iter_mut() {
+                if let Some(EncoderOptions::Aes(aes)) = &mut method.options {
+                    *aes = aes.with_random_iv();
+                }
+            }
+            return Arc::new(methods);
+        }
+    }
+
+    Arc::clone(methods)
+}
+
 /// Sizes and CRCs of the sub-streams of a solid block, one for each entry with a stream, in
 /// order. Sets the size and CRC of every entry from the data its reader returned. An entry
 /// without a stream has no sub-stream, and its reader must return no data.
@@ -934,6 +955,7 @@ pub fn prepare_block<R: Read>(
     if methods.is_empty() {
         return Err(Error::other("prepare_block: `methods` must not be empty"));
     }
+    let methods = block_methods(&methods);
 
     let mut entries = entries;
     let mut r = SeqReader::new(reader);
