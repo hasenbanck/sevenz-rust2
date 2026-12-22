@@ -36,9 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ArchiveWriter` and `prepare_block()` return an error for an `AesEncoderOptions::num_cycles_power`
   above 24. The value 63 wrote an archive whose key is the unhashed password, and values from 64
   on were written as the value of their lower six bits, for example 64 as a single round.
-- `ArchiveWriter` encrypts the header when a block is encrypted and the content methods hold no
-  AES method. An archive of blocks that `prepare_block()` encrypted had a header in clear, with
-  readable entry names, unless the writer got the AES method through `set_content_methods()` too.
+- `ArchiveWriter` encrypts the header with the AES options of the first block that
+  `prepare_block()` encrypted when the content methods hold no AES method. Such an archive had a
+  header in clear, with readable entry names, unless the writer got the AES method through
+  `set_content_methods()` too. The password of that block is now needed to open the archive,
+  also for entries without encryption and for blocks with another password.
+  `set_encrypt_header(false)` keeps the header in clear. A block copied with `push_raw_block()`
+  carries no AES options and leaves the header as the content methods define it.
 - The AES encoder accepts more than 4 GiB of data for one block in a build with overflow checks.
   It panicked there on an unused byte counter.
 
