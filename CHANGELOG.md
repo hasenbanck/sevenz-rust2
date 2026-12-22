@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking change: Removed the public field `AesEncoderOptions::iv`. The writer draws the IV.
   `AesEncoderOptions` holds a private field and is created with `AesEncoderOptions::new()`. A
   struct literal no longer compiles.
+- Breaking change: `Password` and `AesEncoderOptions` no longer implement `Debug`. Formatted
+  output of them, of `EncoderConfiguration` and of `PreparedBlock` contained the password bytes.
+  `EncoderOptions::Aes` is formatted as `Aes`.
 
 ### Fixed
 

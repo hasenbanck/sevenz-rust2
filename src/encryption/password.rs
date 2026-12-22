@@ -12,7 +12,7 @@ use crate::ByteWriter;
 ///
 /// let password: Password = "a password string".into();
 /// ```
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Password(Vec<u8>);
 
 impl Password {

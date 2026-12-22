@@ -411,7 +411,7 @@ impl Default for ZstandardOptions {
 }
 
 #[cfg(feature = "aes256")]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 /// Options for AES256 encryption.
 pub struct AesEncoderOptions {
     /// Password for encryption.
@@ -479,7 +479,7 @@ impl AesEncoderOptions {
 }
 
 /// Encoder-specific options for various compression and encryption methods.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum EncoderOptions {
     #[cfg(feature = "compress")]
     /// Delta filter options.
@@ -511,6 +511,34 @@ pub enum EncoderOptions {
     #[cfg(feature = "aes256")]
     /// AES256 encryption options.
     Aes(AesEncoderOptions),
+}
+
+impl Debug for EncoderOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The AES options hold the password and are formatted as the name of the variant alone.
+        match *self {
+            #[cfg(feature = "compress")]
+            Self::Delta(ref options) => f.debug_tuple("Delta").field(options).finish(),
+            #[cfg(feature = "compress")]
+            Self::Lzma(ref options) => f.debug_tuple("Lzma").field(options).finish(),
+            #[cfg(feature = "compress")]
+            Self::Lzma2(ref options) => f.debug_tuple("Lzma2").field(options).finish(),
+            #[cfg(feature = "brotli")]
+            Self::Brotli(ref options) => f.debug_tuple("Brotli").field(options).finish(),
+            #[cfg(feature = "bzip2")]
+            Self::Bzip2(ref options) => f.debug_tuple("Bzip2").field(options).finish(),
+            #[cfg(feature = "deflate")]
+            Self::Deflate(ref options) => f.debug_tuple("Deflate").field(options).finish(),
+            #[cfg(feature = "lz4")]
+            Self::Lz4(ref options) => f.debug_tuple("Lz4").field(options).finish(),
+            #[cfg(feature = "ppmd")]
+            Self::Ppmd(ref options) => f.debug_tuple("Ppmd").field(options).finish(),
+            #[cfg(feature = "zstd")]
+            Self::Zstd(ref options) => f.debug_tuple("Zstd").field(options).finish(),
+            #[cfg(feature = "aes256")]
+            Self::Aes(_) => f.write_str("Aes"),
+        }
+    }
 }
 
 #[cfg(feature = "aes256")]
