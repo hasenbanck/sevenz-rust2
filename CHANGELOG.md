@@ -11,8 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `AesEncoderOptions::new()` sets `num_cycles_power` to 19, the value 7-Zip writes. The key
   derivation of a new encrypted archive runs 2^19 rounds of SHA-256, which raises the cost of a
-  password guess. Archives written by earlier releases used 2^8 rounds.
-- Removed the public field `AesEncoderOptions::iv`. The writer draws the IV.
+  password guess. Archives written by earlier releases used 2^8 rounds. The derivation runs once
+  for each archive that is written or opened and takes about 10 ms on a CPU with SHA extensions.
+- Breaking change: Removed the public field `AesEncoderOptions::iv`. The writer draws the IV.
+  `AesEncoderOptions` holds a private field and is created with `AesEncoderOptions::new()`. A
+  struct literal no longer compiles.
 
 ### Fixed
 
