@@ -622,6 +622,36 @@ fn encrypted_blocks_and_header_use_distinct_ivs() {
     );
 }
 
+/// The properties of the AES coder store the work factor in six bits, and the value 63 selects a
+/// key without hashing. The writer rejects every work factor above the limit of the reader.
+#[cfg(all(feature = "compress", feature = "aes256"))]
+#[test]
+fn writer_rejects_a_work_factor_above_the_limit() {
+    use std::io::Cursor;
+
+    use sevenz_rust2::{
+        ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password,
+        encoder_options::AesEncoderOptions,
+    };
+
+    for num_cycles_power in [25, 63, 64, 127, 147, 255] {
+        let mut aes = AesEncoderOptions::new(Password::new("test"));
+        aes.num_cycles_power = num_cycles_power;
+
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        writer.set_content_methods(vec![
+            aes.into(),
+            EncoderConfiguration::new(EncoderMethod::COPY),
+        ]);
+        let result =
+            writer.push_archive_entry(ArchiveEntry::new_file("a.bin"), Some(&b"content"[..]));
+        assert!(
+            result.is_err(),
+            "num_cycles_power {num_cycles_power} was accepted"
+        );
+    }
+}
+
 #[cfg(all(feature = "compress", feature = "util"))]
 #[test]
 fn compress_path_does_not_emit_root_dir_entry() {
