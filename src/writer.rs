@@ -180,7 +180,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         if !entry.is_directory
             && let Some(mut r) = reader
         {
-            let methods = block_methods(&self.content_methods);
+            let methods = block_methods(&self.content_methods)?;
             let mut compressed_len = 0;
             let mut compressed = CompressWrapWriter::new(&mut self.output, &mut compressed_len);
 
@@ -439,7 +439,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let mut r = SeqReader::new(reader);
         let mut compressed_len = 0;
         let mut compressed = CompressWrapWriter::new(&mut self.output, &mut compressed_len);
-        let content_methods = block_methods(&self.content_methods);
+        let content_methods = block_methods(&self.content_methods)?;
         let mut more_sizes: Vec<Rc<Cell<usize>>> = Vec::with_capacity(content_methods.len() - 1);
 
         let (crc, size) = {
@@ -596,7 +596,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
 
         methods.push(EncoderConfiguration::new(EncoderMethod::LZMA));
 
-        let methods = block_methods(&Arc::new(methods));
+        let methods = block_methods(&Arc::new(methods)).map_err(std::io::Error::other)?;
 
         let mut encoded_data = Vec::with_capacity(size as usize / 2);
 
@@ -887,7 +887,9 @@ impl PreparedBlock {
 
 /// Returns the methods for one block or for the encrypted header. An AES method gets a new random
 /// IV. Each block and the header are then encrypted with an IV of their own.
-fn block_methods(methods: &Arc<Vec<EncoderConfiguration>>) -> Arc<Vec<EncoderConfiguration>> {
+fn block_methods(
+    methods: &Arc<Vec<EncoderConfiguration>>,
+) -> Result<Arc<Vec<EncoderConfiguration>>> {
     #[cfg(feature = "aes256")]
     {
         use crate::encoder_options::EncoderOptions;
@@ -898,14 +900,14 @@ fn block_methods(methods: &Arc<Vec<EncoderConfiguration>>) -> Arc<Vec<EncoderCon
             let mut methods = methods.as_ref().clone();
             for method in methods.iter_mut() {
                 if let Some(EncoderOptions::Aes(aes)) = &mut method.options {
-                    *aes = aes.with_random_iv();
+                    *aes = aes.with_random_iv()?;
                 }
             }
-            return Arc::new(methods);
+            return Ok(Arc::new(methods));
         }
     }
 
-    Arc::clone(methods)
+    Ok(Arc::clone(methods))
 }
 
 /// Sizes and CRCs of the sub-streams of a solid block, one for each entry with a stream, in
@@ -955,7 +957,7 @@ pub fn prepare_block<R: Read>(
     if methods.is_empty() {
         return Err(Error::other("prepare_block: `methods` must not be empty"));
     }
-    let methods = block_methods(&methods);
+    let methods = block_methods(&methods)?;
 
     let mut entries = entries;
     let mut r = SeqReader::new(reader);

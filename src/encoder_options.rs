@@ -450,14 +450,15 @@ impl AesEncoderOptions {
     }
 
     /// Returns the options with a new random IV.
-    pub(crate) fn with_random_iv(&self) -> Self {
+    pub(crate) fn with_random_iv(&self) -> Result<Self, crate::Error> {
         let mut iv = [0; 16];
-        getrandom::fill(&mut iv).expect("Can't generate IV");
+        getrandom::fill(&mut iv)
+            .map_err(|error| crate::Error::other(format!("Can't generate IV: {error}")))?;
 
-        Self {
+        Ok(Self {
             iv: Some(iv),
             ..self.clone()
-        }
+        })
     }
 
     pub(crate) fn properties(&self) -> [u8; 34] {
