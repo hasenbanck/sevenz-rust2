@@ -44,7 +44,7 @@ nt-time = { version = "0.15", optional = true }
 sha2 = { version = "0.11", optional = true }
 zstd = { version = "0.14", optional = true }
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 
