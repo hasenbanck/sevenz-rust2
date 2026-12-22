@@ -550,37 +550,20 @@ fn encrypted_file_header_requires_password_to_read() {
     );
 }
 
-/// Two blocks with the same content and the encrypted header each get an IV of their own. The
-/// packed streams of the two blocks differ.
+/// Checks an archive of two encrypted blocks with the same content. Each block and the encrypted
+/// header have an IV of their own, the packed streams of the blocks differ, and both entries
+/// decode to `content`.
 #[cfg(all(feature = "compress", feature = "aes256"))]
-#[test]
-fn encrypted_blocks_and_header_use_distinct_ivs() {
+fn assert_blocks_and_header_use_distinct_ivs(
+    bytes: &[u8],
+    password: &sevenz_rust2::Password,
+    content: &[u8],
+) {
     use std::io::Cursor;
 
-    use sevenz_rust2::{
-        Archive, ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password,
-        encoder_options::AesEncoderOptions,
-    };
+    use sevenz_rust2::{Archive, ArchiveReader};
 
-    let content = [0x5A_u8; 4096];
-    let password = Password::new("test");
-
-    let mut bytes = Vec::new();
-    {
-        let mut writer = ArchiveWriter::new(Cursor::new(&mut bytes)).unwrap();
-        writer.set_content_methods(vec![
-            AesEncoderOptions::new(password.clone()).into(),
-            EncoderConfiguration::new(EncoderMethod::COPY),
-        ]);
-        for name in ["a.bin", "b.bin"] {
-            writer
-                .push_archive_entry(ArchiveEntry::new_file(name), Some(content.as_slice()))
-                .unwrap();
-        }
-        writer.finish().unwrap();
-    }
-
-    let archive = Archive::read(&mut Cursor::new(bytes.as_slice()), &password).unwrap();
+    let archive = Archive::read(&mut Cursor::new(bytes), password).unwrap();
     assert_eq!(archive.blocks.len(), 2);
 
     // The properties of the AES coder hold two header bytes, the salt and the IV.
@@ -620,6 +603,104 @@ fn encrypted_blocks_and_header_use_distinct_ivs() {
         bytes[second..second + sizes[1] as usize],
         "identical blocks have identical packed streams"
     );
+
+    let mut reader = ArchiveReader::new(Cursor::new(bytes), password.clone()).unwrap();
+    for name in ["a.bin", "b.bin"] {
+        assert_eq!(reader.read_file(name).unwrap(), content);
+    }
+}
+
+#[cfg(all(feature = "compress", feature = "aes256"))]
+fn aes_copy_methods(password: &sevenz_rust2::Password) -> Vec<sevenz_rust2::EncoderConfiguration> {
+    use sevenz_rust2::{EncoderConfiguration, EncoderMethod, encoder_options::AesEncoderOptions};
+
+    vec![
+        AesEncoderOptions::new(password.clone()).into(),
+        EncoderConfiguration::new(EncoderMethod::COPY),
+    ]
+}
+
+#[cfg(all(feature = "compress", feature = "aes256"))]
+#[test]
+fn encrypted_blocks_and_header_use_distinct_ivs() {
+    use std::io::Cursor;
+
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password};
+
+    let content = [0x5A_u8; 4096];
+    let password = Password::new("test");
+
+    let mut bytes = Vec::new();
+    {
+        let mut writer = ArchiveWriter::new(Cursor::new(&mut bytes)).unwrap();
+        writer.set_content_methods(aes_copy_methods(&password));
+        for name in ["a.bin", "b.bin"] {
+            writer
+                .push_archive_entry(ArchiveEntry::new_file(name), Some(content.as_slice()))
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    assert_blocks_and_header_use_distinct_ivs(&bytes, &password, &content);
+}
+
+#[cfg(all(feature = "compress", feature = "aes256"))]
+#[test]
+fn encrypted_solid_blocks_and_header_use_distinct_ivs() {
+    use std::io::Cursor;
+
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password, SourceReader};
+
+    let content = [0x5A_u8; 4096];
+    let password = Password::new("test");
+
+    let mut bytes = Vec::new();
+    {
+        let mut writer = ArchiveWriter::new(Cursor::new(&mut bytes)).unwrap();
+        writer.set_content_methods(aes_copy_methods(&password));
+        for name in ["a.bin", "b.bin"] {
+            writer
+                .push_archive_entries(
+                    vec![ArchiveEntry::new_file(name)],
+                    vec![SourceReader::new(content.as_slice())],
+                )
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    assert_blocks_and_header_use_distinct_ivs(&bytes, &password, &content);
+}
+
+#[cfg(all(feature = "compress", feature = "aes256"))]
+#[test]
+fn encrypted_prepared_blocks_and_header_use_distinct_ivs() {
+    use std::{io::Cursor, sync::Arc};
+
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password, SourceReader, prepare_block};
+
+    let content = [0x5A_u8; 4096];
+    let password = Password::new("test");
+    let methods = Arc::new(aes_copy_methods(&password));
+
+    let mut bytes = Vec::new();
+    {
+        let mut writer = ArchiveWriter::new(Cursor::new(&mut bytes)).unwrap();
+        writer.set_content_methods(methods.as_ref().clone());
+        for name in ["a.bin", "b.bin"] {
+            let block = prepare_block(
+                Arc::clone(&methods),
+                vec![ArchiveEntry::new_file(name)],
+                vec![SourceReader::new(content.as_slice())],
+            )
+            .unwrap();
+            writer.push_prepared_block(block).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    assert_blocks_and_header_use_distinct_ivs(&bytes, &password, &content);
 }
 
 /// The properties of the AES coder store the work factor in six bits, and the value 63 selects a
