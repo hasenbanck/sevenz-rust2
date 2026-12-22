@@ -14,9 +14,9 @@ fn zeroize(bytes: &mut [u8]) {
 }
 
 /// Number of derived keys a password holds. One archive uses one salt and one work factor in
-/// almost every case.
+/// almost every case. The limit covers a password that several archives use in turns.
 #[cfg(feature = "aes256")]
-const MAX_DERIVED_KEYS: usize = 4;
+const MAX_DERIVED_KEYS: usize = 16;
 
 /// Largest salt the properties of an AES coder can hold.
 #[cfg(feature = "aes256")]
