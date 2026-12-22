@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 0.30.0 - 2026-12-22
+
 ### Changed
 
+- Bumped `lzma-rust2` to 0.27.
 - `AesEncoderOptions::new()` sets `num_cycles_power` to 19, the value 7-Zip writes. The key
   derivation of a new encrypted archive runs 2^19 rounds of SHA-256, which raises the cost of a
   password guess. Archives written by earlier releases used 2^8 rounds. The derivation runs once
@@ -49,10 +52,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It panicked there on an unused byte counter.
 
 ## 0.29.0 - 2026-12-20
-
-### Changed
-
-- Bumped `lzma-rust2` to 0.27.
 
 ### Added
 
