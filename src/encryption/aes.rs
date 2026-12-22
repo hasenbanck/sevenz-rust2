@@ -296,7 +296,6 @@ pub(crate) struct Aes256Sha256Encoder<W> {
     enc: Aes256CbcEnc,
     buffer: Vec<u8>,
     finished: bool,
-    write_size: u32,
 }
 
 #[cfg(feature = "compress")]
@@ -312,7 +311,6 @@ impl<W> Aes256Sha256Encoder<W> {
             enc: Aes256CbcEnc::new(&Array::from(key), &iv.into()),
             buffer: Default::default(),
             finished: false,
-            write_size: 0,
         })
     }
 
@@ -323,9 +321,7 @@ impl<W> Aes256Sha256Encoder<W> {
     {
         let block2: &mut Array<u8, _> = (&mut *block).try_into().unwrap();
         self.enc.encrypt_block(block2);
-        self.output.write_all(block)?;
-        self.write_size += block.len() as u32;
-        Ok(())
+        self.output.write_all(block)
     }
 }
 
