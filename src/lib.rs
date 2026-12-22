@@ -34,7 +34,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 extern crate wasm_bindgen;
 
 #[cfg(feature = "compress")]
@@ -78,7 +78,7 @@ pub use util::compress::*;
 pub use util::decompress::*;
 #[cfg(feature = "util")]
 pub use util::limits::ExtractLimits;
-#[cfg(all(feature = "util", target_arch = "wasm32"))]
+#[cfg(all(feature = "util", target_arch = "wasm32", target_os = "unknown"))]
 pub use util::wasm::*;
 #[cfg(feature = "compress")]
 pub use writer::*;

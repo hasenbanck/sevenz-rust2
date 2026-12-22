@@ -5,5 +5,5 @@ pub(crate) mod decompress;
 mod entry_path;
 pub(crate) mod limits;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) mod wasm;
