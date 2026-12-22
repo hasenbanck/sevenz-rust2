@@ -35,6 +35,8 @@ pub fn compress<W: Write + Seek>(src: impl AsRef<Path>, dest: W) -> Result<W, Er
 /// [`AesEncoderOptions`]. Use [`ArchiveWriter`] with [`AesEncoderOptions::num_cycles_power`] to
 /// set a different work factor.
 ///
+/// An empty password is an error.
+///
 /// Symbolic links inside a source directory are followed. A link that creates a cycle is
 /// an error and a link without a target is skipped.
 ///
@@ -48,13 +50,14 @@ pub fn compress_encrypted<W: Write + Seek>(
     dest: W,
     password: Password,
 ) -> Result<W, Error> {
-    let mut archive_writer = ArchiveWriter::new(dest)?;
-    if !password.is_empty() {
-        archive_writer.set_content_methods(vec![
-            AesEncoderOptions::new(password).into(),
-            EncoderMethod::LZMA2.into(),
-        ]);
+    if password.is_empty() {
+        return Err(Error::PasswordRequired);
     }
+    let mut archive_writer = ArchiveWriter::new(dest)?;
+    archive_writer.set_content_methods(vec![
+        AesEncoderOptions::new(password).into(),
+        EncoderMethod::LZMA2.into(),
+    ]);
     let parent = if src.as_ref().is_dir() {
         src.as_ref()
     } else {
@@ -97,6 +100,8 @@ pub fn compress_to_path(src: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result
 /// [`AesEncoderOptions`]. Use [`ArchiveWriter`] with [`AesEncoderOptions::num_cycles_power`] to
 /// set a different work factor.
 ///
+/// An empty password is an error.
+///
 /// Symbolic links inside a source directory are followed. A link that creates a cycle is
 /// an error and a link without a target is skipped.
 ///
@@ -110,6 +115,9 @@ pub fn compress_to_path_encrypted(
     dest: impl AsRef<Path>,
     password: Password,
 ) -> Result<(), Error> {
+    if password.is_empty() {
+        return Err(Error::PasswordRequired);
+    }
     if let Some(path) = dest.as_ref().parent()
         && !path.exists()
     {
