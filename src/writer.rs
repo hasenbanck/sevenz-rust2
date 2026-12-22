@@ -139,7 +139,14 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         self
     }
 
-    /// Whether to enable the encryption of the -header. Default is `true`.
+    /// Whether to enable the encryption of the header. Default is `true`.
+    ///
+    /// The header is encrypted with the AES options of the content methods. When the content
+    /// methods hold none, the AES options of the first encrypted block are used, for example of a
+    /// block from [`prepare_block`]. An archive without AES options has a header in clear.
+    ///
+    /// The header holds the names, sizes and times of the entries. With `false` they are readable
+    /// without the password.
     pub fn set_encrypt_header(&mut self, enabled: bool) {
         self.encrypt_header = enabled;
     }
@@ -585,12 +592,21 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let mut must_encrypt_header = false;
 
         if self.encrypt_header {
-            for conf in self.content_methods.iter() {
-                if conf.method.id() == EncoderMethod::AES256_SHA256.id() {
-                    methods.push(conf.clone());
-                    must_encrypt_header = true;
-                    break;
-                }
+            // The AES options of the first encrypted block cover a writer whose blocks were
+            // encrypted by `prepare_block` and whose content methods hold no AES method.
+            let aes = self
+                .content_methods
+                .iter()
+                .chain(
+                    self.unpack_info
+                        .blocks
+                        .iter()
+                        .flat_map(|block| block.methods.iter()),
+                )
+                .find(|conf| conf.method.id() == EncoderMethod::AES256_SHA256.id());
+            if let Some(conf) = aes {
+                methods.push(conf.clone());
+                must_encrypt_header = true;
             }
         }
 

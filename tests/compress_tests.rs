@@ -703,6 +703,42 @@ fn encrypted_prepared_blocks_and_header_use_distinct_ivs() {
     assert_blocks_and_header_use_distinct_ivs(&bytes, &password, &content);
 }
 
+/// A writer without an AES content method encrypts the header with the AES options of an
+/// encrypted prepared block. The entry names are readable with the password alone.
+#[cfg(all(feature = "compress", feature = "aes256"))]
+#[test]
+fn encrypted_prepared_block_encrypts_the_header() {
+    use std::{io::Cursor, sync::Arc};
+
+    use sevenz_rust2::{
+        Archive, ArchiveEntry, ArchiveReader, ArchiveWriter, Password, SourceReader, prepare_block,
+    };
+
+    let content = b"content";
+    let password = Password::new("test");
+
+    let mut bytes = Vec::new();
+    {
+        let mut writer = ArchiveWriter::new(Cursor::new(&mut bytes)).unwrap();
+        let block = prepare_block(
+            Arc::new(aes_copy_methods(&password)),
+            vec![ArchiveEntry::new_file("a.bin")],
+            vec![SourceReader::new(content.as_slice())],
+        )
+        .unwrap();
+        writer.push_prepared_block(block).unwrap();
+        writer.finish().unwrap();
+    }
+
+    assert!(
+        Archive::read(&mut Cursor::new(bytes.as_slice()), &Password::empty()).is_err(),
+        "the header is readable without the password"
+    );
+
+    let mut reader = ArchiveReader::new(Cursor::new(bytes.as_slice()), password).unwrap();
+    assert_eq!(reader.read_file("a.bin").unwrap(), content);
+}
+
 #[cfg(all(feature = "compress", feature = "aes256"))]
 #[test]
 fn debug_output_of_an_aes_configuration_holds_no_password() {
