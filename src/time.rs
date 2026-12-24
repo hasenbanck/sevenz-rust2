@@ -91,7 +91,7 @@ impl From<NtTime> for std::time::SystemTime {
     /// # Panics
     ///
     /// Panics when the platform's `SystemTime` cannot hold the time. On Windows this applies to
-    /// a file time of 2^63 or more.
+    /// a file time of 2^63 or more. On WASI with Rust 1.93 it applies to a time before 1970.
     #[inline]
     fn from(file_time: NtTime) -> Self {
         file_time
@@ -104,15 +104,12 @@ impl NtTime {
     /// Converts the file time to a [`SystemTime`](std::time::SystemTime). Returns `None` when
     /// the platform's `SystemTime` cannot hold the time.
     pub(crate) fn checked_system_time(self) -> Option<std::time::SystemTime> {
-        let duration = std::time::Duration::new(
-            self.0 / NtTime::FILE_TIMES_PER_SEC,
-            u32::try_from((self.0 % NtTime::FILE_TIMES_PER_SEC) * 100)
-                .expect("the number of nanoseconds is not a valid `u32`"),
-        );
-
-        std::time::SystemTime::UNIX_EPOCH
-            .checked_sub(NtTime::UNIX_EPOCH.sub(NtTime::NT_TIME_EPOCH))?
-            .checked_add(duration)
+        let unix_epoch = std::time::SystemTime::UNIX_EPOCH;
+        if self >= NtTime::UNIX_EPOCH {
+            unix_epoch.checked_add(self.sub(NtTime::UNIX_EPOCH))
+        } else {
+            unix_epoch.checked_sub(NtTime::UNIX_EPOCH.sub(self))
+        }
     }
 }
 
@@ -124,14 +121,18 @@ impl TryFrom<std::time::SystemTime> for NtTime {
     fn try_from(st: std::time::SystemTime) -> Result<Self, Self::Error> {
         use std::time::SystemTime;
 
-        let elapsed = st
-            .duration_since(
-                SystemTime::UNIX_EPOCH - (NtTime::UNIX_EPOCH.sub(NtTime::NT_TIME_EPOCH)),
-            )
-            .map(|d| d.as_nanos())
-            .map_err(|_| NtTimeError::Negative)?;
+        // A target's `SystemTime` may start at the Unix epoch. The offset between the epochs is
+        // applied to the duration, which holds the full range on every target.
+        let offset = NtTime::UNIX_EPOCH.sub(NtTime::NT_TIME_EPOCH);
+        let elapsed = match st.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(after) => offset.checked_add(after).ok_or(NtTimeError::Overflow)?,
+            Err(e) => offset
+                .checked_sub(e.duration())
+                .ok_or(NtTimeError::Negative)?,
+        };
 
-        let file_time = u64::try_from(elapsed / 100).map_err(|_| NtTimeError::Overflow)?;
+        let file_time =
+            u64::try_from(elapsed.as_nanos() / 100).map_err(|_| NtTimeError::Overflow)?;
 
         Ok(Self::new(file_time))
     }
@@ -148,5 +149,63 @@ impl From<NtTime> for nt_time::FileTime {
 impl From<nt_time::FileTime> for NtTime {
     fn from(value: nt_time::FileTime) -> Self {
         Self::new(value.to_raw())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+
+    #[test]
+    fn system_time_from_the_unix_epoch_on_converts_on_every_target() {
+        assert_eq!(
+            NtTime::try_from(SystemTime::UNIX_EPOCH),
+            Ok(NtTime::UNIX_EPOCH)
+        );
+        let time = SystemTime::UNIX_EPOCH + Duration::new(1, 500);
+        assert_eq!(
+            NtTime::try_from(time),
+            Ok(NtTime::new(NtTime::UNIX_EPOCH.0 + 10_000_005))
+        );
+    }
+
+    #[test]
+    fn system_time_before_the_unix_epoch_converts_down_to_the_nt_epoch() {
+        let offset = NtTime::UNIX_EPOCH.sub(NtTime::NT_TIME_EPOCH);
+        // WASI targets may have a `SystemTime` that starts at the Unix epoch.
+        let Some(nt_epoch) = SystemTime::UNIX_EPOCH.checked_sub(offset) else {
+            return;
+        };
+        assert_eq!(NtTime::try_from(nt_epoch), Ok(NtTime::NT_TIME_EPOCH));
+        assert_eq!(
+            NtTime::try_from(nt_epoch + Duration::from_secs(1)),
+            Ok(NtTime::new(10_000_000))
+        );
+        if let Some(earlier) = nt_epoch.checked_sub(Duration::from_secs(1)) {
+            assert_eq!(NtTime::try_from(earlier), Err(NtTimeError::Negative));
+        }
+    }
+
+    #[test]
+    fn nt_time_from_the_unix_epoch_on_converts_on_every_target() {
+        assert_eq!(SystemTime::from(NtTime::UNIX_EPOCH), SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            SystemTime::from(NtTime::new(NtTime::UNIX_EPOCH.0 + 10_000_005)),
+            SystemTime::UNIX_EPOCH + Duration::new(1, 500)
+        );
+    }
+
+    #[test]
+    fn nt_time_before_the_unix_epoch_converts_when_the_target_holds_it() {
+        for file_time in [0, 1, 10_000_000, NtTime::UNIX_EPOCH.0 - 1] {
+            let before =
+                Duration::from_nanos_u128(u128::from(NtTime::UNIX_EPOCH.0 - file_time) * 100);
+            assert_eq!(
+                NtTime::new(file_time).checked_system_time(),
+                SystemTime::UNIX_EPOCH.checked_sub(before)
+            );
+        }
     }
 }
