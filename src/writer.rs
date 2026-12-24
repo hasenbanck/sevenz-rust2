@@ -1,5 +1,8 @@
 mod counting_writer;
-#[cfg(all(feature = "util", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "util",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 mod lazy_file_reader;
 mod pack_info;
 mod seq_reader;
@@ -18,7 +21,10 @@ use std::{fs::File, path::Path};
 pub(crate) use counting_writer::CountingWriter;
 use crc32fast::Hasher;
 
-#[cfg(all(feature = "util", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "util",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 pub(crate) use self::lazy_file_reader::LazyFileReader;
 pub(crate) use self::seq_reader::SeqReader;
 pub use self::source_reader::SourceReader;
