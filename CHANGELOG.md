@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+
+- Breaking change: The JavaScript bindings and the `wasm-bindgen` and `js-sys` dependencies are
+  limited to `wasm32-unknown-unknown`. On WASI targets `compress()`, `decompress()` and
+  `decompress_with_limits()` are the file system helpers of native targets (#175).
+
+### Added
+
+- Emscripten and WASI targets have the file system API, such as `ArchiveReader::open()`,
+  `ArchiveWriter::create()` and the compression and extraction helpers (#175). Compressing a
+  directory on WASI needs Rust 1.94 or newer.
+
+### Fixed
+
+- Programs for Emscripten targets link. The linker failed on undefined `__wbindgen_*` symbols
+  (#175).
+- `NtTime::try_from()` converts a `SystemTime` on targets whose `SystemTime` starts at the Unix
+  epoch. `NtTime::now()` and `ArchiveEntry::from_path()` panicked there, for example on WASI with
+  Rust 1.93.
+- An `NtTime` from 1970 on converts to a `SystemTime` on these targets. The conversion panicked for
+  every time.
+
 ## 0.30.0 - 2026-12-22
 
 ### Changed

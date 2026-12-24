@@ -104,12 +104,21 @@ writer.finish().expect("compress ok");
 
 ### WASM support
 
-WASM is supported, but you can't use the default features. We provide a "default_wasm" feature that contains all default
-features with the needed changes to support WASM:
+On `wasm32-unknown-unknown` use the "default_wasm" feature in place of the default features. It contains all default
+features with the needed changes for this target and exports JavaScript bindings through `wasm-bindgen`:
 
 ```bash
 RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build --target wasm32-unknown-unknown --no-default-features --features=default_wasm
 ```
+
+Emscripten and WASI targets such as `wasm32-unknown-emscripten` and `wasm32-wasip1` use the default features. They
+provide the file system functions of native targets, for example `ArchiveReader::open()` and `decompress_file()`:
+
+```bash
+cargo build --target wasm32-wasip1
+```
+
+Compressing a directory on WASI needs Rust 1.94 or newer.
 
 ## Licence
 
